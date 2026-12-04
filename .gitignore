@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local secrets & runtime artifacts
+.env
+.env.*
+*.key
+*.pem
+publish.json
+comment_guard_state.json
+
+# Downloaded media & temporary outputs
+output/
+downloads/
+*.mp4
+*.mov
+*.m4v
+*.wav
+*.mp3
+*.m4a
+*.srt

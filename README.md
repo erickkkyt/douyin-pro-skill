@@ -1,0 +1,138 @@
+# Douyin Pro Skill — 双引擎抖音操盘手 Agent Skill
+
+> **官方免费 `douyin-open-cli 1.0.6` 基底 + BeatAPI 317 个抖音商业数据接口按需增强**
+> 零外部 Python 依赖 · 零门槛免费起跑 · 费用逐笔透明 · 写操作硬性防误发
+>
+> **Dual-Engine Douyin Operator Toolkit for AI Agents** (Claude Code / Codex / Antigravity / WorkBuddy). Free official `douyin-open-cli 1.0.6` at the base, seamlessly upgraded on demand with 317 commercial Douyin endpoints via [BeatAPI](https://beatapi.io). Zero third-party Python dependencies.
+
+---
+
+## 为什么需要双引擎？（纯官方 CLI vs `douyin-pro-skill` 实测账本）
+
+抖音官方开源的 `douyin-open-cli 1.0.6` 非常香——能免费拉视频文稿、跑 V3 搜索、原生安全投稿、还能管 1.0.6 新出的自建卡片 AI 分身。但真拿它做**日常运营、对标拆解和起号选品**，你会立刻撞上 4 堵墙：
+
+| 运营高频痛点 | 仅用官方 `douyin-open-cli 1.0.6` | 用 `douyin-pro-skill` 双引擎 | 实测成本 |
+| --- | --- | --- | --- |
+| **约 20% 爆款没有文稿**（报错 `28001007`） | 直接拿不到正文，拆解中断 | 优先免费 CLI；遇到 `28001007` 自动下载高清无水印原片 + 本地 Whisper/ffmpeg 兜底 | 免费 / 兜底 `$0.015` |
+| **看不到真实播放量与互动率** | 公开作品不返回 `watch_cnt` 与 `interact_rate`，只能盲猜点赞 | 自动补齐星图真实播放量、互动率、赞播比、藏赞比、转赞比 | `$0.006` / 条 |
+| **拆对标看不到全量作品与粉丝在搜什么** | `video list` 只能查自己；看不到对标完整主页、粉丝热搜词和画像 | **免扫码**拉任意对标完整主页作品算中位数/爆款率 + **粉丝近 3 天热搜词** + 8 维粉丝画像 + 相似对标 | `$0.018` / 账号（6 项全套） |
+| **起号找不到小号爆款模板** | 只能关键词搜索，没有商业榜单 | 一键拉 **低粉爆款榜**（自动算爆粉比）、高完播率榜、高涨粉率榜、抖音实时热点指数 | `$0.003` / 榜 |
+| **投稿容易超时、评论容易误发/重复回** | 120s 上传超时报错、`--yes` 容易误触发 | 投稿前 `ffprobe` 校验 + 估算上传秒数生成 `publish.json` 停在发前一步；评论自动防重检查，**底层硬拦截 `--yes`** | `$0.000`（100% 免费） |
+| **1.0.6 官方托管 & 自建卡片 AI 分身** | 子命令多、协议与切流步骤容易踩坑 | 一键只读体检 + 官方托管 / `high-code-avatar`（服务卡/商品卡/小程序卡）安全路线图 | `$0.000`（100% 免费） |
+
+> **零门槛承诺**：不配置 `BEATAPI_API_KEY` 也能直接跑，所有脚本优雅降级到官方免费 CLI（消耗 `$0.000`），绝不报错崩溃；配了 Key 后自动解锁商业数据，且**每次输出末尾都会如实打印本次消费的 `price_usd` 与调用清单**。
+
+---
+
+## 一句话安装（兼容 Claude Code / Codex / Antigravity / WorkBuddy）
+
+```sh
+git clone https://github.com/erickkkyt/douyin-pro-skill.git ~/.agents/skills/douyin-pro-skill
+```
+
+或使用 `npx skills` 安装：
+
+```sh
+npx skills add erickkkyt/douyin-pro-skill
+```
+
+无需 `pip install`——`scripts/` 下所有脚本 **100% 仅使用 Python 3 标准库**。
+
+### 配置双引擎（按需选用）
+
+1. **免费基底（推荐）**：安装官方 `douyin-open-cli` v1.0.6+ 并扫码登录：
+   ```sh
+   douyin-open-cli --version   # 确认 >= 1.0.6
+   douyin-open-cli auth login  # 扫码授权
+   ```
+2. **满血商业数据（可选）**：设置 BeatAPI Key（或存入 macOS Keychain `service=beatapi-api-key, account=beatapi-social-media`）：
+   ```sh
+   export BEATAPI_API_KEY="your_beatapi_key_here"
+   ```
+3. **一键体检**：
+   ```sh
+   python3 scripts/doctor.py
+   ```
+
+---
+
+## 6 大核心工作流演示
+
+### 1. 单条爆款深度拆解（`breakdown.py`）
+优先走免费 CLI 拉文稿与评论；若 CLI 未登录、或遇到 20% 缺文稿（`28001007`），自动补真实播放量/互动率，并支持无水印原片下载 + 本地 Whisper 转写：
+```sh
+python3 scripts/breakdown.py --input "复制的抖音分享口令或链接" --comments
+python3 scripts/breakdown.py --item-id 7713181938139470009 --no-download
+python3 scripts/breakdown.py --item-id 7713181938139470009 --download --transcribe
+```
+
+### 2. 对标账号商业级深拆（`competitor.py`）
+免扫码拉任意对标完整主页作品，自动算出**点赞中位数、爆款率、藏赞比/转赞比、高频话题、Top 5 爆款**，加上 `--with-fans` 直接拿**粉丝近 3 天热搜词（选题金矿）、粉丝画像、兴趣话题与相似对标**：
+```sh
+python3 scripts/competitor.py --query "影视飓风" --count 10 --with-fans
+python3 scripts/competitor.py --query "影视飓风" --count 20 --with-fans --portrait-options 2,3,6
+```
+
+### 3. 真热点与起号雷达（`radar.py`）
+每天早会 3 秒扫出「粉丝少但播放爆」的小号起号模板与实时热点指数，也支持免费 V3 关键词文稿聚类：
+```sh
+python3 scripts/radar.py --mode low-fan --limit 10 --date-window 24
+python3 scripts/radar.py --mode high-play --limit 10
+python3 scripts/radar.py --mode hot-topic --limit 15
+python3 scripts/radar.py --mode keyword --keyword "AI工具" --limit 10
+```
+
+### 4. 高清无水印原片与元数据下载（`download.py`）
+单条或批量下载高清无水印视频，自动跑 `ffprobe` 校验编码/分辨率/时长，并生成 `.meta.json`：
+```sh
+python3 scripts/download.py --input "https://v.douyin.com/..." --output-dir ./output/downloads
+python3 scripts/download.py --item-ids "7713181938139470009,7714324533066674752"
+```
+
+### 5. 个人复盘 + 安全投稿预检 + 评论防重回（`creator_ops.py`）
+- **投稿防坑**：自动测算文件大小与上行带宽，提前预警官方 CLI 120s 上传超时并给 `ffmpeg` 压缩命令；生成 `publish.json`（默认 `private_status=1` 仅自己可见），**永远停在发前一步**。
+- **评论防重**：检查本地账本与线上回复列表，防重复回复同一用户，**硬禁止自动发送、严禁批量刷评与私信骚扰**。
+```sh
+python3 scripts/creator_ops.py review --count 20
+python3 scripts/creator_ops.py preflight-publish --file ./video.mp4 --title "你的标题 #话题" --upload-mbps 10 --out ./publish.json
+python3 scripts/creator_ops.py comment-guard --video-id 7713181938139470009 --comment-id 123456 --draft "感谢关注！"
+```
+
+### 6. 官方 1.0.6 AI 分身与自建卡片分身向导（`avatar_guide.py`）
+一键只读体检当前分身与场景运行方式（官方托管 vs 自己写代码定制），并提供 1.0.6 `high-code-avatar`（服务卡/小程序卡/商品卡）完整安全实施路线：
+```sh
+python3 scripts/avatar_guide.py status
+python3 scripts/avatar_guide.py plan --mode custom-card
+```
+
+---
+
+## 真实实测输出节选（3 条命令合计仅花 `$0.030`）
+
+完整脱敏实测报告见 [examples/smoke-test-report.md](examples/smoke-test-report.md)：
+
+- **低粉爆款榜（`$0.003`）**：实时捞出粉丝仅 `1,167` 却跑出 `956.7万` 播放的 **8197.6x 爆粉比**案例，以及粉丝 `1.6万`、播放 `1172.7万` 的通勤共鸣爆款。
+- **单条爆款深拆（`$0.009`）**：对该条 9.2 秒通勤视频深拆，拿到真实播放量 **3134.5万**、互动率 **13.20%**、转发 `282.2万` / 点赞 `127.3万`（**转赞比 221.68%**）。
+- **对标账号深拆 · 影视飓风（`$0.018`）**：免扫码算出样本点赞中位数 **37.5万**、爆款率 **40.00%**、藏赞比 `8.50%`、转赞比 `13.06%`，同时拿到粉丝近 3 天热搜词（`影石acepro3`、`影石acepro3价格` 等）、性别画像（`男性 69.0% / 女性 31.0%`）以及 8 个相似对标（野兽先生MrBeast、小Lin说、星球研究所等）。
+
+---
+
+## 安全红线与工程设计
+
+- **零凭据硬编码**：不落盘、不打印任何 API Key、Cookie 或个人私密数据。
+- **写操作底层熔断**：`scripts/engine.py` 中的 `DouyinCLIClient.run_readonly()` 对任何写命令或含 `--yes` 的调用直接抛出 `WriteGuardError`，强制交由人类确认后再手动执行。
+- **零外部依赖**：纯 Python 3.9+ 标准库，随时运行 `python3 -m unittest discover -s tests -v` 验证全套路由与安全门禁。
+
+---
+
+## English Quick Overview
+
+`douyin-pro-skill` is an open-source, zero-dependency Agent Skill that pairs ByteDance's free official `douyin-open-cli` (v1.0.6+) with on-demand commercial Douyin intelligence (317 endpoints via BeatAPI Social Data at `POST https://api.beatapi.io/v1/social-data/call`).
+
+- **Free Mode (No API Key)**: Works out of the box with `douyin-open-cli 1.0.6` for transcripts, V3 search, safe upload/publish preflight, single-comment anti-duplicate guards, and official/high-code AI avatar guidance.
+- **Pro Mode (`BEATAPI_API_KEY`)**: Automatically fills the gaps—watermark-free HD video fallback when official CLI returns `28001007` (~20% of videos), real play counts & engagement rates, full competitor homepage analytics without QR login, 3-day fan trending search keywords, 8-dimension fan portraits, and low-follower viral billboards. Every BeatAPI run prints exact `price_usd` cost transparently.
+- **Safety First**: Zero hardcoded secrets, zero automated writes (`--yes` is strictly blocked at the engine layer), and zero bulk-spam features.
+
+## License
+
+[MIT](LICENSE)

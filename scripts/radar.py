@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Workflow 3: Real viral radar & account-launch opportunity scanner."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine  # noqa: E402
+
+
+BILLBOARD_ACTIONS: dict[str, tuple[str, str]] = {
+    "low-fan": ("douyin.billboard.fetch_hot_total_low_fan_list", "低粉爆款榜（起号抄作业金矿）"),
+    "high-play": ("douyin.billboard.fetch_hot_total_high_play_list", "高完播率榜"),
+    "high-fan": ("douyin.billboard.fetch_hot_total_high_fan_list", "高涨粉率榜"),
+}
+
+
+def _normalize_billboard_items(resp: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+    data = resp.get("data")
+    objs: list[Any] = []
+    if isinstance(data, dict):
+        inner = data.get("data")
+        if isinstance(inner, dict) and isinstance(inner.get("objs"), list):
+            objs = inner["objs"]
+        elif isinstance(data.get("objs"), list):
+            objs = data["objs"]
+    items: list[dict[str, Any]] = []
+    for raw in objs[:limit]:
+        if not isinstance(raw, dict):
+            continue
+        fans = int(raw.get("fans_cnt") or 0)
+        plays = int(raw.get("play_cnt") or 0)
+        burst_ratio = round(plays / max(fans, 1), 1) if plays > 0 else None
+        items.append(
+            {
+                "item_id": str(raw.get("item_id") or ""),
+                "item_title": str(raw.get("item_title") or "").strip(),
+                "nick_name": str(raw.get("nick_name") or "").strip(),
+                "fans_cnt": fans,
+                "play_cnt": plays,
+                "like_cnt": int(raw.get("like_cnt") or 0),
+                "like_rate": raw.get("like_rate"),
+                "follow_rate": raw.get("follow_rate"),
+                "burst_to_fans_ratio": burst_ratio,
+                "item_url": raw.get("item_url") or (f"https://www.douyin.com/video/{raw.get('item_id')}" if raw.get("item_id") else None),
+            }
+        )
+    return items
+
+
+def _normalize_hot_topics(resp: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+    data = resp.get("data")
+    rows = data.get("current") if isinstance(data, dict) else []
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in rows[:limit]:
+        if not isinstance(raw, dict):
+            continue
+        out.append(
+            {
+                "rank": raw.get("rank"),
+                "category": raw.get("category"),
+                "topic_name": raw.get("topic_name"),
+                "topic_index": raw.get("topic_index"),
+                "vv": raw.get("vv"),
+                "content_cnt": raw.get("content_cnt"),
+            }
+        )
+    return out
+
+
+def run_radar(
+    *,
+    mode: str = "low-fan",
+    limit: int = 10,
+    date_window: int = 24,
+    keyword: str = "",
+    disable_beatapi: bool = False,
+    cli: engine.DouyinCLIClient | None = None,
+    api: engine.BeatAPIClient | None = None,
+) -> dict[str, Any]:
+    cli = cli or engine.DouyinCLIClient()
+    tracker = api.tracker if api is not None else engine.CostTracker()
+    api = api or engine.BeatAPIClient(tracker=tracker, disabled=disable_beatapi)
+
+    engines_used: list[str] = []
+    notes: list[str] = []
+    sections: dict[str, Any] = {}
+
+    modes_to_run = ["low-fan", "high-play", "hot-topic"] if mode == "all" else [mode]
+
+    for m in modes_to_run:
+        if m in BILLBOARD_ACTIONS:
+            action, title = BILLBOARD_ACTIONS[m]
+            if not api.configured:
+                notes.append(
+                    f"「{title}」需要 BeatAPI 商业接口（约 $0.003/次）；未配置 `BEATAPI_API_KEY` 时可先改用 `--mode keyword --keyword <行业词>` 跑免费 CLI V3 搜索。"
+                )
+                continue
+            if "beatapi" not in engines_used:
+                engines_used.append("beatapi")
+            params: dict[str, Any] = {
+                "page": 1,
+                "page_size": max(1, min(limit, 50)),
+                "date_window": date_window,
+            }
+            if keyword:
+                params["keyword"] = keyword
+            try:
+                resp = api.call(action, params)
+                sections[m] = {"title": title, "items": _normalize_billboard_items(resp, limit)}
+            except engine.EngineError as exc:
+                notes.append(f"{title}拉取失败：{exc}")
+
+        elif m == "hot-topic":
+            if not api.configured:
+                notes.append("「抖音实时热点指数榜」需要配置 `BEATAPI_API_KEY`（约 $0.003/次）。")
+                continue
+            if "beatapi" not in engines_used:
+                engines_used.append("beatapi")
+            try:
+                resp = api.call("douyin.index.fetch_current_hot_topic", {})
+                sections["hot-topic"] = {
+                    "title": "抖音实时热点指数榜",
+                    "items": _normalize_hot_topics(resp, limit),
+                }
+            except engine.EngineError as exc:
+                notes.append(f"抖音实时热点指数拉取失败：{exc}")
+
+        elif m == "keyword":
+            if not keyword:
+                notes.append("`--mode keyword` 需要传入 `--keyword <搜索词>`。")
+                continue
+            cli_auth = cli.auth_status()
+            if cli_auth["installed"] and cli_auth["logged_in"]:
+                if "douyin-open-cli" not in engines_used:
+                    engines_used.append("douyin-open-cli")
+                resp = cli.run_readonly(
+                    [
+                        "search",
+                        "video",
+                        "--keyword",
+                        keyword,
+                        "--count",
+                        str(max(1, min(limit, 20))),
+                        "--publish-time",
+                        "7",
+                        "--sort-type",
+                        "1",
+                    ]
+                )
+                raw_vids = (resp.get("data") or {}).get("video_list") or []
+                items = []
+                for raw in raw_vids[:limit]:
+                    if not isinstance(raw, dict):
+                        continue
+                    norm = engine.normalize_aweme(raw)
+                    norm["has_high_quality_text"] = bool(raw.get("high_quality_text"))
+                    norm["text_preview"] = str(raw.get("high_quality_text") or "")[:160]
+                    items.append(norm)
+                sections["keyword"] = {
+                    "title": f"免费 V3 关键词热帖聚类 · {keyword}",
+                    "items": items,
+                }
+            elif api.configured:
+                if "beatapi" not in engines_used:
+                    engines_used.append("beatapi")
+                notes.append("官方 CLI 未登录，已自动改用 BeatAPI 低粉爆款榜关键词筛选。")
+                resp = api.call(
+                    "douyin.billboard.fetch_hot_total_low_fan_list",
+                    {"page": 1, "page_size": max(1, min(limit, 50)), "date_window": date_window, "keyword": keyword},
+                )
+                sections["keyword"] = {
+                    "title": f"低粉爆款榜关键词筛选 · {keyword}",
+                    "items": _normalize_billboard_items(resp, limit),
+                }
+            else:
+                notes.append("免费关键词搜索需先登录 `douyin-open-cli auth login`，或配置 `BEATAPI_API_KEY`。")
+
+    status = "ok" if sections else "degraded"
+    return {
+        "status": status,
+        "mode": mode,
+        "date_window_hours": date_window,
+        "keyword": keyword or None,
+        "engines_used": engines_used,
+        "beatapi_configured": api.configured,
+        "sections": sections,
+        "notes": notes,
+        "cost": tracker.summary_dict(),
+        "cost_summary": tracker.human_summary(),
+    }
+
+
+def render_human(res: dict[str, Any]) -> str:
+    lines = [
+        f"# 抖音真热点与起号雷达 · mode={res['mode']}",
+        "",
+        f"- **引擎路由**：{', '.join(res['engines_used']) if res['engines_used'] else '无可用引擎（降级）'} | 时间窗口：{res['date_window_hours']}h"
+        + (f" | 关键词：{res['keyword']}" if res.get("keyword") else ""),
+    ]
+
+    for key, sec in res["sections"].items():
+        lines.append("")
+        lines.append(f"## {sec['title']}（{len(sec['items'])} 条）")
+        if key == "hot-topic":
+            for item in sec["items"]:
+                lines.append(
+                    f"- #{item.get('rank')} **[{item.get('category') or '综合'}] {item.get('topic_name')}** — 指数 {engine.format_count(item.get('topic_index'))} | 播放 {engine.format_count(item.get('vv'))} | 内容数 {engine.format_count(item.get('content_cnt'))}"
+                )
+        elif key == "keyword" and sec["items"] and "desc" in sec["items"][0]:
+            for idx, item in enumerate(sec["items"], start=1):
+                lines.append(
+                    f"{idx}. **{item['desc'][:70] or '（无标题）'}** — 点赞 {engine.format_count(item['digg_count'])} | 作者 {item['author_nickname'] or '-'} | 文稿={'有' if item.get('has_high_quality_text') else '无'} (`{item['aweme_id']}`)"
+                )
+        else:
+            for idx, item in enumerate(sec["items"], start=1):
+                ratio = f" | 爆粉比 **{item['burst_to_fans_ratio']}x**" if item.get("burst_to_fans_ratio") else ""
+                lines.append(
+                    f"{idx}. **{item['item_title'][:70] or '（无标题）'}** — @{item['nick_name'] or '-'}（粉丝 {engine.format_count(item['fans_cnt'])}）| 播放 **{engine.format_count(item['play_cnt'])}** | 点赞 {engine.format_count(item['like_cnt'])}{ratio} (`{item['item_id']}`)"
+                )
+
+    if res["notes"]:
+        lines.append("")
+        lines.append("## 说明与提示")
+        for note in res["notes"]:
+            lines.append(f"- {note}")
+
+    lines.append("")
+    lines.append(f"> {res['cost_summary']}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="抖音低粉爆款榜 / 高完播率榜 / 高涨粉率榜 / 实时指数与关键词雷达")
+    parser.add_argument(
+        "--mode",
+        choices=["low-fan", "high-play", "high-fan", "hot-topic", "keyword", "all"],
+        default="low-fan",
+        help="雷达模式（默认 low-fan 低粉爆款榜）",
+    )
+    parser.add_argument("--limit", type=int, default=10, help="每类返回条数（默认 10）")
+    parser.add_argument("--date-window", type=int, choices=[1, 24, 72, 168], default=24, help="榜单时间窗口小时数（1/24/72/168）")
+    parser.add_argument("--keyword", default="", help="过滤或搜索关键词")
+    parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    parser.add_argument("--no-beatapi", action="store_true", help="禁用 BeatAPI（模拟免费 CLI 降级模式）")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    res = run_radar(
+        mode=args.mode,
+        limit=args.limit,
+        date_window=args.date_window,
+        keyword=args.keyword,
+        disable_beatapi=args.no_beatapi,
+    )
+    engine.print_output(res, render_human(res), args.json)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
