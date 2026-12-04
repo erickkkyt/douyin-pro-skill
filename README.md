@@ -20,11 +20,17 @@
 | **投稿容易超时、评论容易误发/重复回** | 120s 上传超时报错、`--yes` 容易误触发 | 投稿前 `ffprobe` 校验 + 估算上传秒数生成 `publish.json` 停在发前一步；评论自动防重检查，**底层硬拦截 `--yes`** | `$0.000`（100% 免费） |
 | **1.0.6 官方托管 & 自建卡片 AI 分身** | 子命令多、协议与切流步骤容易踩坑 | 一键只读体检 + 官方托管 / `high-code-avatar`（服务卡/商品卡/小程序卡）安全路线图 | `$0.000`（100% 免费） |
 
-> **零门槛承诺**：不配置 `BEATAPI_API_KEY` 也能直接跑，所有脚本优雅降级到官方免费 CLI（消耗 `$0.000`），绝不报错崩溃；配了 Key 后自动解锁商业数据，且**每次输出末尾都会如实打印本次消费的 `price_usd` 与调用清单**。
-
 ---
 
-## 一句话安装（兼容 Claude Code / Codex / Antigravity / WorkBuddy）
+## 快速安装与上手
+
+### 零基础小白一句话安装（直接复制发给你的 AI Agent）
+
+如果你用 **Claude Code / Codex / Antigravity / WorkBuddy**，不用手敲任何命令，直接把下面这句话发给它：
+
+> 帮我安装并配置 `douyin-pro-skill`：先检查本机有没有装 `douyin-open-cli` 1.0.6+（没有就按官方指南 `https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md` 帮我装好），再把 `https://github.com/erickkkyt/douyin-pro-skill` 装进我的 Agent Skills 目录，然后运行它的 `scripts/doctor.py` 做体检；如果需要扫码登录抖音，直接用 `douyin-open-cli auth login --begin` 把二维码图片发给我扫，等我回复“已确认”后再完成登录。
+
+### 开发者手动一句话安装
 
 ```sh
 git clone https://github.com/erickkkyt/douyin-pro-skill.git ~/.agents/skills/douyin-pro-skill
@@ -36,23 +42,40 @@ git clone https://github.com/erickkkyt/douyin-pro-skill.git ~/.agents/skills/dou
 npx skills add erickkkyt/douyin-pro-skill
 ```
 
-无需 `pip install`——`scripts/` 下所有脚本 **100% 仅使用 Python 3 标准库**。
+无需 `pip install`——`scripts/` 下所有脚本 **100% 仅使用 Python 3.9+ 标准库**。
 
-### 配置双引擎（按需选用）
+---
 
-1. **免费基底（推荐）**：安装官方 `douyin-open-cli` v1.0.6+ 并扫码登录：
-   ```sh
-   douyin-open-cli --version   # 确认 >= 1.0.6
-   douyin-open-cli auth login  # 扫码授权
-   ```
-2. **满血商业数据（可选）**：设置 BeatAPI Key（或存入 macOS Keychain `service=beatapi-api-key, account=beatapi-social-media`）：
-   ```sh
-   export BEATAPI_API_KEY="your_beatapi_key_here"
-   ```
-3. **一键体检**：
-   ```sh
-   python3 scripts/doctor.py
-   ```
+### 3 种开箱模式（丰俭由人，零成本起步）
+
+| 开箱模式 | 需要配置什么 | 能用什么能力 | 费用说明 |
+| --- | --- | --- | --- |
+| **1. 零门槛免费纯 CLI 模式** | 仅安装并扫码登录 `douyin-open-cli 1.0.6`（不配 Key） | 免费文稿与画面描述、V3 搜索、个人作品复盘、安全投稿预检、评论防重草稿、官方与自建卡片 AI 分身 | **$0.000 永久免费**，绝不报错崩溃 |
+| **2. 免扫码纯 BeatAPI 模式** | 仅配置 `BEATAPI_API_KEY`（无需扫码登录抖音） | 单条爆款真实播放量与互动率、免扫码对标全量深拆、粉丝近 3 天热搜词与 8 维画像、低粉爆款榜/高完播榜/实时指数、高清无水印原片下载 | 按次透明计费（单次 `$0.003` 起），每次运行末尾精确回显 `price_usd` |
+| **3. 双引擎满血模式（推荐）** | 官方 CLI 已登录 + 配置 `BEATAPI_API_KEY` | 能免费走 CLI 的优先 0 元走 CLI；缺文稿（`28001007`）、真实播放量、全量对标、榜单与无水印下载自动无缝补齐 | **最省钱**：免费基底 + 商业能力按需逐笔透明计费 |
+
+---
+
+### 获取与配置 `BEATAPI_API_KEY`（两步解锁商业数据）
+
+1. **获取 Key**：前往 [https://beatapi.io](https://beatapi.io) 注册账号并在控制台创建一个 API Key；
+2. **写入环境变量**（按系统任选其一；macOS 亦支持存入 Keychain `service=beatapi-api-key, account=beatapi-social-media`）：
+
+```sh
+# macOS / Linux (zsh / bash)
+export BEATAPI_API_KEY="your_beatapi_key_here"
+```
+
+```powershell
+# Windows PowerShell
+$env:BEATAPI_API_KEY="your_beatapi_key_here"
+```
+
+3. **一键体检验证**：
+
+```sh
+python3 ~/.agents/skills/douyin-pro-skill/scripts/doctor.py
+```
 
 ---
 
@@ -129,8 +152,9 @@ python3 scripts/avatar_guide.py plan --mode custom-card
 
 `douyin-pro-skill` is an open-source, zero-dependency Agent Skill that pairs ByteDance's free official `douyin-open-cli` (v1.0.6+) with on-demand commercial Douyin intelligence (317 endpoints via BeatAPI Social Data at `POST https://api.beatapi.io/v1/social-data/call`).
 
-- **Free Mode (No API Key)**: Works out of the box with `douyin-open-cli 1.0.6` for transcripts, V3 search, safe upload/publish preflight, single-comment anti-duplicate guards, and official/high-code AI avatar guidance.
-- **Pro Mode (`BEATAPI_API_KEY`)**: Automatically fills the gaps—watermark-free HD video fallback when official CLI returns `28001007` (~20% of videos), real play counts & engagement rates, full competitor homepage analytics without QR login, 3-day fan trending search keywords, 8-dimension fan portraits, and low-follower viral billboards. Every BeatAPI run prints exact `price_usd` cost transparently.
+- **Free Mode (No API Key)**: Works out of the box with `douyin-open-cli 1.0.6` for transcripts, V3 search, safe upload/publish preflight, single-comment anti-duplicate guards, and official/high-code AI avatar guidance (`$0.000`).
+- **BeatAPI-Only Mode (No QR Login)**: Set `BEATAPI_API_KEY` from [beatapi.io](https://beatapi.io) to analyze viral videos, full competitor homepages, 3-day fan trending keywords, 8-dimension fan portraits, low-follower viral billboards, and watermark-free HD downloads without scanning a Douyin QR code.
+- **Full Dual-Engine Mode**: Uses the free official CLI first and upgrades seamlessly via BeatAPI only when needed, printing exact `price_usd` usage on every commercial run.
 - **Safety First**: Zero hardcoded secrets, zero automated writes (`--yes` is strictly blocked at the engine layer), and zero bulk-spam features.
 
 ## License

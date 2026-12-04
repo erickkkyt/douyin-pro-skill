@@ -353,6 +353,14 @@ class DouyinCLIClient:
         fallback = Path.home() / ".local" / "bin" / "douyin-open-cli"
         if fallback.is_file():
             return str(fallback)
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_appdata:
+            win_env_bin = Path(local_appdata) / "douyin-open-cli" / "bin" / "douyin-open-cli.exe"
+            if win_env_bin.is_file():
+                return str(win_env_bin)
+        win_home_bin = Path.home() / "AppData" / "Local" / "douyin-open-cli" / "bin" / "douyin-open-cli.exe"
+        if win_home_bin.is_file():
+            return str(win_home_bin)
         return None
 
     @property

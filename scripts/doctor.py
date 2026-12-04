@@ -26,8 +26,12 @@ def parse_semver(ver: str | None) -> tuple[int, int, int] | None:
         return None
 
 
-def run_doctor(*, disable_beatapi: bool = False) -> dict[str, Any]:
-    cli = engine.DouyinCLIClient()
+def run_doctor(
+    *,
+    disable_beatapi: bool = False,
+    cli: engine.DouyinCLIClient | None = None,
+) -> dict[str, Any]:
+    cli = cli if cli is not None else engine.DouyinCLIClient()
     cli_status = cli.auth_status()
     ver_tuple = parse_semver(cli_status.get("version"))
     cli_meets_106 = bool(ver_tuple and ver_tuple >= (1, 0, 6))
@@ -58,7 +62,9 @@ def run_doctor(*, disable_beatapi: bool = False) -> dict[str, Any]:
 
     recommendations: list[str] = []
     if not cli_status["installed"]:
-        recommendations.append("安装官方免费 CLI：参考 https://github.com/bytedance/douyin-open-cli 安装 v1.0.6+。")
+        recommendations.append(
+            "安装官方免费 CLI（v1.0.6+）：参考官方安装指南 https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md"
+        )
     elif not cli_meets_106:
         recommendations.append(
             f"当前 douyin-open-cli 版本为 {cli_status.get('version')}，建议运行 `douyin-open-cli self update` 升级到 1.0.6+ 以支持 V3 搜索与自建卡片分身。"

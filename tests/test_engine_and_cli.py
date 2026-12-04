@@ -342,6 +342,42 @@ class TestDualEngineWorkflows(unittest.TestCase):
         self.assertEqual(engine.format_percent(2.2168, is_ratio=True), "221.68%")
         self.assertEqual(engine.format_percent(0.0406, is_ratio=True), "4.06%")
 
+    def test_doctor_uninstalled_cli_recommends_official_guide(self) -> None:
+        cli = FakeCLI(installed=False, logged_in=False)
+        rep = doctor.run_doctor(disable_beatapi=True, cli=cli)
+        self.assertEqual(rep["mode"], "unconfigured")
+        joined = "\n".join(rep["recommendations"])
+        self.assertIn(
+            "https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md",
+            joined,
+        )
+        self.assertNotIn("github.com/bytedance", joined)
+
+    def test_find_binary_windows_localappdata_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            win_local = tmp_path / "LocalAppData"
+            win_bin = win_local / "douyin-open-cli" / "bin" / "douyin-open-cli.exe"
+            win_bin.parent.mkdir(parents=True, exist_ok=True)
+            win_bin.write_text("stub", encoding="utf-8")
+
+            with patch.dict("os.environ", {"DOUYIN_OPEN_CLI_BIN": "", "LOCALAPPDATA": str(win_local)}, clear=False), \
+                 patch("shutil.which", return_value=None), \
+                 patch.object(Path, "home", return_value=tmp_path / "EmptyHome"):
+                found = engine.DouyinCLIClient.find_binary()
+            self.assertEqual(found, str(win_bin))
+
+            # Also verify Path.home()/AppData/Local fallback when LOCALAPPDATA is unset
+            home_dir = tmp_path / "WinHome"
+            home_bin = home_dir / "AppData" / "Local" / "douyin-open-cli" / "bin" / "douyin-open-cli.exe"
+            home_bin.parent.mkdir(parents=True, exist_ok=True)
+            home_bin.write_text("stub", encoding="utf-8")
+            with patch.dict("os.environ", {"DOUYIN_OPEN_CLI_BIN": "", "LOCALAPPDATA": ""}, clear=False), \
+                 patch("shutil.which", return_value=None), \
+                 patch.object(Path, "home", return_value=home_dir):
+                found_home = engine.DouyinCLIClient.find_binary()
+            self.assertEqual(found_home, str(home_bin))
+
 
 if __name__ == "__main__":
     unittest.main()
