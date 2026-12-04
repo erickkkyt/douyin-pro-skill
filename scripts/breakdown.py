@@ -54,22 +54,37 @@ def run_breakdown(
     do_transcribe: bool = False,
     with_comments: bool = False,
     output_dir: str | None = None,
+    max_usd: float | None = None,
     disable_beatapi: bool = False,
     cli: engine.DouyinCLIClient | None = None,
     api: engine.BeatAPIClient | None = None,
 ) -> dict[str, Any]:
     cli = cli or engine.DouyinCLIClient()
-    tracker = api.tracker if api is not None else engine.CostTracker()
-    api = api or engine.BeatAPIClient(tracker=tracker, disabled=disable_beatapi)
+    tracker = api.tracker if api is not None else engine.CostTracker(max_usd=max_usd)
+    if api is not None and max_usd is not None:
+        tracker.max_usd = engine.resolve_max_usd(max_usd)
+    api = api or engine.BeatAPIClient(tracker=tracker, max_usd=max_usd, disabled=disable_beatapi)
 
     cli_auth = cli.auth_status()
     cli_ready = bool(cli_auth["installed"] and cli_auth["logged_in"])
 
-    target = engine.resolve_aweme_target(raw_input=raw_input, item_id=item_id, api=api)
+    notes: list[str] = []
+    budget_tripped = False
+    try:
+        target = engine.resolve_aweme_target(raw_input=raw_input, item_id=item_id, api=api)
+    except engine.BudgetLimitError as exc:
+        budget_tripped = True
+        notes.append(str(exc))
+        target = {
+            "item_id": engine.extract_item_id(item_id or "") or engine.extract_item_id(raw_input or ""),
+            "share_url": engine.extract_url(raw_input or ""),
+            "resolved_via": None,
+            "share_detail_response": None,
+        }
     resolved_id = target["item_id"]
     share_url = target["share_url"]
-
-    notes: list[str] = []
+    if target.get("resolved_via") == "local_302":
+        notes.append("已通过本地 302 跳转 0 成本解析出作品 ID（省去短链解析 API 费用）。")
     engines_used: list[str] = []
     video_info: dict[str, Any] = {}
     transcript: dict[str, Any] = {
@@ -125,7 +140,7 @@ def run_breakdown(
                 engines_used.append("beatapi")
 
     # 3. BeatAPI enrichment (real play count + detail fallback + missing-text download fallback)
-    if api.configured and resolved_id:
+    if api.configured and resolved_id and not budget_tripped:
         if "beatapi" not in engines_used:
             engines_used.append("beatapi")
 
@@ -135,17 +150,24 @@ def run_breakdown(
                 aweme = engine.dig_aweme_detail(detail_resp)
                 if aweme:
                     video_info = {**video_info, **{k: v for k, v in engine.normalize_aweme(aweme).items() if v}}
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
             except engine.EngineError as exc:
                 notes.append(f"BeatAPI 作品详情拉取失败：{exc}")
 
         # Always enrich real play count & interact_rate (missing in official CLI)
-        try:
-            play_resp = api.call("douyin.xingtu_v2.get_item_play_count", {"item_id": resolved_id})
-            xingtu_stats = engine.extract_xingtu_stats(play_resp)
-        except engine.EngineError as exc:
-            notes.append(f"真实播放量接口暂不可用（部分小体量/新发作品未入星图库）：{exc}")
+        if not budget_tripped:
+            try:
+                play_resp = api.call("douyin.xingtu_v2.get_item_play_count", {"item_id": resolved_id})
+                xingtu_stats = engine.extract_xingtu_stats(play_resp)
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
+            except engine.EngineError as exc:
+                notes.append(f"真实播放量接口暂不可用（部分小体量/新发作品未入星图库）：{exc}")
 
-        if with_comments and not comments:
+        if with_comments and not comments and not budget_tripped:
             try:
                 cmt_resp = api.call("douyin.app.v3.fetch_video_comments", {"aweme_id": resolved_id, "cursor": 0, "count": 20})
                 raw_cmts = (cmt_resp.get("data") or {}).get("comments") or []
@@ -160,6 +182,9 @@ def run_breakdown(
                         for c in raw_cmts[:15]
                         if isinstance(c, dict)
                     ]
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
             except engine.EngineError as exc:
                 notes.append(f"评论拉取失败：{exc}")
 
@@ -168,7 +193,7 @@ def run_breakdown(
             or do_transcribe
             or (auto_fallback_download and bool(transcript["missing_from_cli"]))
         )
-        if need_fallback_download:
+        if need_fallback_download and not budget_tripped:
             try:
                 dl_params = {"aweme_id": resolved_id} if resolved_id else {"share_url": share_url}
                 hq_resp = api.call("douyin.app.v3.fetch_video_high_quality_play_url", dl_params)
@@ -191,16 +216,19 @@ def run_breakdown(
                             transcript["srt_path"] = tr.get("srt_path")
                         else:
                             notes.append(f"本地转写未完成：{tr.get('reason')}")
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
             except engine.EngineError as exc:
                 notes.append(f"无水印原片下载兜底失败：{exc}")
-        elif not transcript["text"]:
+        elif not transcript["text"] and not budget_tripped:
             notes.append("当前未下载原片（省去 $0.015）；如需下载无水印原片并本地转写文案，请加 `--download --transcribe`。")
     elif not api.configured:
         notes.append(
-            "未配置 BEATAPI_API_KEY（免费降级模式）：已跳过真实播放量、真实互动率及无水印原片兜底；配置后可自动解锁。"
+            f"未配置 BeatAPI Key（免费降级模式）：已跳过真实播放量、真实互动率及无水印原片兜底；{engine.BEATAPI_BIND_HINT}"
         )
         if not resolved_id and share_url:
-            notes.append("短链解析为数字 aweme_id 在无 Key 模式下无法完成，请传入包含 `/video/<数字ID>` 的完整链接或直接传 `--item-id`。")
+            notes.append("本地 302 跳转未能解析出数字 aweme_id；请传入包含 `/video/<数字ID>` 的完整链接、直接传 `--item-id`，或配置 BeatAPI Key（https://beatapi.io）。")
 
     # Merge best-known metrics (ensure numeric types even if API returns numeric strings)
     watch_cnt = engine.to_int(xingtu_stats.get("watch_cnt")) or engine.to_int(video_info.get("play_count"))
@@ -333,6 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--transcribe", action="store_true", help="下载无水印原片后调用本地 ffmpeg + whisper-cli 自动转写")
     parser.add_argument("--comments", action="store_true", help="同步拉取高赞评论用于受众痛点分析")
     parser.add_argument("--output-dir", help="视频与转写文稿保存目录")
+    parser.add_argument("--max-usd", type=float, default=None, help="单次运行 BeatAPI 预算上限（美元，默认 0.20，0=不限）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     parser.add_argument("--no-beatapi", action="store_true", help="禁用 BeatAPI（强制免费 CLI 降级模式）")
     return parser
@@ -352,6 +381,7 @@ def main() -> int:
         do_transcribe=args.transcribe,
         with_comments=args.comments,
         output_dir=args.output_dir,
+        max_usd=args.max_usd,
         disable_beatapi=args.no_beatapi,
     )
     engine.print_output(res, render_human(res), args.json)

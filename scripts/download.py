@@ -20,12 +20,16 @@ def run_download(
     output_dir: str | None = None,
     metadata_only: bool = False,
     do_transcribe: bool = False,
+    max_usd: float | None = None,
     disable_beatapi: bool = False,
     api: engine.BeatAPIClient | None = None,
 ) -> dict[str, Any]:
-    tracker = api.tracker if api is not None else engine.CostTracker()
-    api = api or engine.BeatAPIClient(tracker=tracker, disabled=disable_beatapi)
+    tracker = api.tracker if api is not None else engine.CostTracker(max_usd=max_usd)
+    if api is not None and max_usd is not None:
+        tracker.max_usd = engine.resolve_max_usd(max_usd)
+    api = api or engine.BeatAPIClient(tracker=tracker, max_usd=max_usd, disabled=disable_beatapi)
 
+    notes: list[str] = []
     targets: list[dict[str, str | None]] = []
     if item_ids:
         for raw_id in item_ids:
@@ -35,6 +39,11 @@ def run_download(
     if raw_input:
         aid = engine.extract_item_id(raw_input)
         url = engine.extract_url(raw_input)
+        if not aid and url:
+            local_res = engine.resolve_short_url_local(url)
+            if local_res.get("item_id"):
+                aid = str(local_res["item_id"])
+                notes.append("已通过本地 302 跳转 0 成本解析出作品 ID。")
         if aid or url:
             targets.append({"aweme_id": aid, "share_url": url})
 
@@ -43,6 +52,7 @@ def run_download(
             "status": "error",
             "message": "未识别到有效的抖音作品 ID 或分享链接。",
             "items": [],
+            "notes": notes,
             "cost": tracker.summary_dict(),
             "cost_summary": tracker.human_summary(),
         }
@@ -52,10 +62,11 @@ def run_download(
             "status": "degraded",
             "beatapi_configured": False,
             "message": (
-                "官方 douyin-open-cli 不提供无水印视频文件下载能力。"
-                "请配置 `BEATAPI_API_KEY` 后重试（单条高清无水印原片解析约 $0.015）。"
+                "官方 douyin-open-cli 不提供无水印视频文件下载能力（单条高清无水印原片解析约 $0.015）。"
+                f"请{engine.BEATAPI_BIND_HINT}"
             ),
             "items": [],
+            "notes": notes,
             "cost": tracker.summary_dict(),
             "cost_summary": tracker.human_summary(),
         }
@@ -111,6 +122,12 @@ def run_download(
             else:
                 entry["status"] = "no_play_url"
                 entry["error"] = "接口未返回可用的无水印原片地址"
+        except engine.BudgetLimitError as exc:
+            entry["status"] = "budget_stopped"
+            entry["error"] = str(exc)
+            results.append(entry)
+            notes.append(str(exc))
+            break
         except engine.EngineError as exc:
             entry["status"] = "failed"
             entry["error"] = str(exc)
@@ -121,9 +138,10 @@ def run_download(
         "status": "ok" if ok_count > 0 else "failed",
         "beatapi_configured": True,
         "output_dir": str(out_dir),
-        "total": len(results),
+        "total": len(targets),
         "succeeded": ok_count,
         "items": results,
+        "notes": notes,
         "cost": tracker.summary_dict(),
         "cost_summary": tracker.human_summary(),
     }
@@ -152,6 +170,12 @@ def render_human(res: dict[str, Any]) -> str:
         else:
             lines.append(f"{idx}. ❌ `{item.get('aweme_id') or '-'}` 失败：{item.get('error') or item['status']}")
 
+    if res.get("notes"):
+        lines.append("")
+        lines.append("## 说明与提示")
+        for note in res["notes"]:
+            lines.append(f"- {note}")
+
     lines.append("")
     lines.append(f"> {res['cost_summary']}")
     return "\n".join(lines)
@@ -164,6 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", help="下载输出目录（默认 ./output/downloads）")
     parser.add_argument("--metadata-only", action="store_true", help="仅获取原片信息与元数据，不落盘视频文件")
     parser.add_argument("--transcribe", action="store_true", help="下载后调用本地 ffmpeg + whisper-cli 自动转写")
+    parser.add_argument("--max-usd", type=float, default=None, help="单次运行 BeatAPI 预算上限（美元，默认 0.20，0=不限）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     parser.add_argument("--no-beatapi", action="store_true", help="禁用 BeatAPI（模拟无 Key 降级）")
     return parser
@@ -181,6 +206,7 @@ def main() -> int:
         output_dir=args.output_dir,
         metadata_only=args.metadata_only,
         do_transcribe=args.transcribe,
+        max_usd=args.max_usd,
         disable_beatapi=args.no_beatapi,
     )
     engine.print_output(res, render_human(res), args.json)

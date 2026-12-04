@@ -110,3 +110,48 @@ python3 scripts/avatar_guide.py plan --mode official
 python3 scripts/avatar_guide.py plan --mode custom-card
 ```
 - 回复用户时统一使用“官方托管”与“自己写代码定制”，场景统一称呼为“评论 / AI 聊天 / 私聊”，不暴露内部 `voice_id`，不代签法律协议，不试探群聊场景。
+
+---
+
+## 操盘手自动连招工作流（直接交付明天能拍的选题与脚本）
+
+### 连招 A：起号抄爆款连招（低粉爆款榜 → 串拆 Top 2–3 → 直接出跟拍脚本）
+
+**触发口语**：“我要起一个 XX 赛道新号，帮我找今天最容易抄的爆款并给 3 个开场白”
+
+1. **Step 1 · 捞低粉爆款样本**（`$0.003`）：
+   ```sh
+   python3 "$SKILL_DIR/scripts/radar.py" --mode low-fan --limit 10 --date-window 24 --json
+   ```
+   - 筛选规则：优先选「粉丝 < 5 万且爆粉比 > 100x」或与用户赛道结构可迁移的 Top 2–3 条 `item_id`。
+2. **Step 2 · 串跑单条深拆**（每条 `$0.009`，默认不下载原片）：
+   ```sh
+   python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <TOP1_ID>
+   python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <TOP2_ID>
+   ```
+   - 如需口播逐字稿且 CLI 缺文稿，再由用户决定是否对其中 1 条加 `--download --transcribe`。
+3. **Step 3 · Agent 交付模板**：
+   - **今日 3 个可直接跟拍选题**（标明借鉴自哪条低粉爆款、原爆粉比/转赞比/藏赞比）；
+   - **每条前 3 秒黄金开场白**（结合用户赛道改写，去 AI 味、直接可念）；
+   - **30–45 秒主体结构**（钩子 → 反差/实操 → 结尾评论区诱导词）；
+   - 末尾汇总本次连招总费用（通常 `$0.021`–`$0.030`）。
+
+### 连招 B：对标截流连招（全量对标 + 粉丝近 3 天热搜词 → 串拆 Top 2 → 5 个截流选题）
+
+**触发口语**：“帮我深拆 XX 对标账号，顺便按他粉丝最近搜的词给我出 5 个截流选题”
+
+1. **Step 1 · 免扫码拉全量作品与粉丝热搜词**（`$0.018`）：
+   ```sh
+   python3 "$SKILL_DIR/scripts/competitor.py" --query "<对标账号>" --count 20 --with-fans --json
+   ```
+   - 自动拿：点赞中位数、爆款率、Top 5 爆款 `aweme_id`、粉丝近 3 天热搜词、粉丝画像与相似对标。
+2. **Step 2 · 串跑 Top 2 爆款深拆**（`$0.018`）：
+   ```sh
+   python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <TOP1_AWEME_ID>
+   python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <TOP2_AWEME_ID>
+   ```
+3. **Step 3 · Agent 交付模板**：
+   - **对标爆款公式拆解**：稳定底盘（点赞中位数）+ 爆款触发因子（赞播比/藏赞比/转赞比谁最高）+ 固定母题结构；
+   - **5 个高命中截流选题**：逐一锚定「粉丝近 3 天热搜词」中的高分热词，给出「选题标题 + 切入角度 + 前 3 秒开场白」；
+   - **对标矩阵延伸**：从相似对标中挑出 2–3 个适合继续深挖的同赛道中腰部账号；
+   - 末尾汇总本次连招总费用（通常约 `$0.036`）。

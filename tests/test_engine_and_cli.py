@@ -56,14 +56,25 @@ class FakeCLI(engine.DouyinCLIClient):
 
 
 class FakeBeatAPI(engine.BeatAPIClient):
-    def __init__(self, *, configured: bool = True, responses: dict[str, dict] | None = None):
-        super().__init__(api_key="dummy-test-value" if configured else "", disabled=not configured)
+    def __init__(
+        self,
+        *,
+        configured: bool = True,
+        responses: dict[str, dict] | None = None,
+        max_usd: float | None = None,
+    ):
+        super().__init__(
+            api_key="dummy-test-value" if configured else "",
+            max_usd=max_usd,
+            disabled=not configured,
+        )
         self._responses = responses or {}
         self.called_actions: list[tuple[str, dict]] = []
 
     def call(self, action: str, params: dict | None = None) -> dict:
         if not self.configured:
             raise engine.EngineError("BeatAPI key not configured")
+        self.tracker.check_budget(action)
         params = params or {}
         self.called_actions.append((action, params))
         if action not in self._responses:
@@ -159,7 +170,7 @@ class TestDualEngineWorkflows(unittest.TestCase):
         self.assertEqual(res["engines_used"], ["douyin-open-cli"])
         self.assertEqual(res["transcript"]["text"], "这是免费拉取的完整口播文稿。")
         self.assertEqual(res["cost"]["total_price_usd"], "0.000")
-        self.assertTrue(any("未配置 BEATAPI_API_KEY" in n for n in res["notes"]))
+        self.assertTrue(any("https://beatapi.io" in n for n in res["notes"]))
 
     def test_breakdown_28001007_triggers_fallback_and_play_count(self) -> None:
         cli = FakeCLI(
@@ -535,6 +546,215 @@ class TestDualEngineWorkflows(unittest.TestCase):
                  patch.object(Path, "home", return_value=home_dir):
                 found_home = engine.DouyinCLIClient.find_binary()
             self.assertEqual(found_home, str(home_bin))
+
+    def test_local_302_short_url_resolution_and_beatapi_fallback(self) -> None:
+        class _FakeHTTPResp:
+            def __init__(self, final_url: str, body: bytes = b"") -> None:
+                self._url = final_url
+                self._body = body
+                self.status = 200
+
+            def geturl(self) -> str:
+                return self._url
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeHTTPResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        # 1) Video short URL -> extracts item_id locally at $0 cost without touching BeatAPI
+        api_zero = FakeBeatAPI(configured=True, responses={})
+        with patch.object(
+            engine,
+            "urlopen",
+            return_value=_FakeHTTPResp("https://www.douyin.com/video/7481234567890123456?from=share"),
+        ):
+            target = engine.resolve_aweme_target(
+                raw_input="8.12 复制打开抖音 https://v.douyin.com/iRNBho6u/ 看看",
+                api=api_zero,
+            )
+        self.assertEqual(target["item_id"], "7481234567890123456")
+        self.assertEqual(target["resolved_via"], "local_302")
+        self.assertEqual(api_zero.called_actions, [])
+
+        # 2) User profile short URL -> extracts sec_uid locally at $0 cost without touching BeatAPI
+        with patch.object(
+            engine,
+            "urlopen",
+            return_value=_FakeHTTPResp("https://www.douyin.com/user/MS4wLjABAAAA_local302SecUid987654?from=share"),
+        ):
+            sec_res = engine.resolve_sec_uid_target(
+                profile_url="https://v.douyin.com/userShort123/",
+                api=api_zero,
+            )
+        self.assertEqual(sec_res["sec_uid"], "MS4wLjABAAAA_local302SecUid987654")
+        self.assertEqual(sec_res["resolved_via"], "local_302")
+        self.assertEqual(api_zero.called_actions, [])
+
+        # 3) Local 302 failure gracefully falls back to BeatAPI
+        api_fb = FakeBeatAPI(
+            configured=True,
+            responses={
+                "douyin.app.v3.fetch_one_video_by_share_url": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"aweme_detail": {"aweme_id": "7489999999999999999", "desc": "回退解析成功"}},
+                },
+                "douyin.web.get_sec_user_id": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"sec_user_id": "MS4wLjABAAAA_apiFallbackSecUid"},
+                },
+            },
+        )
+        with patch.object(engine, "urlopen", side_effect=OSError("simulated network timeout")):
+            fb_video = engine.resolve_aweme_target(raw_input="https://v.douyin.com/broken/", api=api_fb)
+            fb_user = engine.resolve_sec_uid_target(profile_url="https://v.douyin.com/brokenUser/", api=api_fb)
+        self.assertEqual(fb_video["item_id"], "7489999999999999999")
+        self.assertEqual(fb_video["resolved_via"], "beatapi_share_url")
+        self.assertEqual(fb_user["sec_uid"], "MS4wLjABAAAA_apiFallbackSecUid")
+        self.assertEqual(fb_user["resolved_via"], "beatapi_web_sec_uid")
+
+    def test_key_file_0600_priority_and_zero_cost_usage_check(self) -> None:
+        secret_sample = "mock_demo_credential_do_not_echo_9988"
+        env_sample = "mock_env_credential_higher_priority_7766"
+
+        class _FakeUsageResp:
+            def __init__(self, status: int, body: dict) -> None:
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> "_FakeUsageResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "douyin-pro-skill" / "beatapi_key"
+            # 1) Auth failure MUST refuse to write file and never echo raw key
+            with patch.object(engine, "urlopen", return_value=_FakeUsageResp(401, {"error": {"message": "invalid key"}})):
+                fail_res = doctor.run_bind_key(raw_key=secret_sample, storage="file", key_file=cfg_file)
+            self.assertFalse(fail_res["authenticated"])
+            self.assertFalse(fail_res["saved"])
+            self.assertFalse(cfg_file.exists())
+            self.assertNotIn(secret_sample, json.dumps(fail_res, ensure_ascii=False))
+
+            # 2) Auth success saves 0600 file and never echoes raw key
+            with patch.object(engine, "urlopen", return_value=_FakeUsageResp(200, {"status": "ok"})):
+                ok_res = doctor.run_bind_key(raw_key=secret_sample, storage="file", key_file=cfg_file)
+            self.assertTrue(ok_res["authenticated"])
+            self.assertTrue(ok_res["saved"])
+            self.assertTrue(cfg_file.is_file())
+            mode = cfg_file.stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            self.assertNotIn(secret_sample, json.dumps(ok_res, ensure_ascii=False))
+
+            # 3) Resolution priority: env > file > keychain
+            with patch.dict("os.environ", {"BEATAPI_API_KEY": ""}, clear=False):
+                k1, src1 = engine.resolve_beatapi_key(allow_keychain=False, key_file=cfg_file)
+            self.assertEqual((k1, src1), (secret_sample, "file"))
+
+            with patch.dict("os.environ", {"BEATAPI_API_KEY": env_sample}, clear=False):
+                k2, src2 = engine.resolve_beatapi_key(allow_keychain=False, key_file=cfg_file)
+            self.assertEqual((k2, src2), (env_sample, "env"))
+
+            # 4) Zero-cost check_beatapi_auth on saved file never echoes raw key
+            with patch.dict("os.environ", {"BEATAPI_API_KEY": ""}, clear=False), patch.object(
+                engine, "urlopen", return_value=_FakeUsageResp(200, {"balance": "ok"})
+            ):
+                chk = engine.check_beatapi_auth(key_file=cfg_file)
+            self.assertTrue(chk["authenticated"])
+            self.assertEqual(chk["key_source"], "file")
+            self.assertNotIn(secret_sample, json.dumps(chk, ensure_ascii=False))
+
+    def test_budget_limit_circuit_breaker_preserves_partial_results(self) -> None:
+        cli = FakeCLI(installed=True, logged_in=False)
+        api = FakeBeatAPI(
+            configured=True,
+            max_usd=0.008,  # Allows 2 x $0.003 = $0.006, trips before 3rd call ($0.009 > $0.008)
+            responses={
+                "douyin.billboard.fetch_hot_account_search_list": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {
+                        "data": {
+                            "user_list": [
+                                {"nick_name": "测试大V", "user_id": "MS4wLjABAAAA_budget_test", "fans_cnt": 500000}
+                            ]
+                        }
+                    },
+                },
+                "douyin.app.v3.fetch_user_post_videos": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {
+                        "has_more": False,
+                        "max_cursor": 0,
+                        "aweme_list": [
+                            {
+                                "aweme_id": "7700000000000000111",
+                                "desc": "已拉取到的作品",
+                                "author": {"nickname": "测试大V"},
+                                "statistics": {"digg_count": 9999, "comment_count": 100, "collect_count": 300, "share_count": 80},
+                            }
+                        ],
+                    },
+                },
+                "douyin.billboard.fetch_hot_account_fans_interest_search_list": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"data": [{"word": "不应到达", "hot_score": 99}]},
+                },
+            },
+        )
+        res = competitor.run_competitor(query="测试大V", count=5, with_fans=True, cli=cli, api=api)
+        # Must NOT crash and MUST keep already fetched account + videos
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["account"]["nick_name"], "测试大V")
+        self.assertEqual(res["analytics"]["sample_size"], 1)
+        self.assertEqual(res["fans_insights"]["interest_search_words_3d"], [])
+        self.assertTrue(res["cost"]["budget_tripped"])
+        self.assertEqual(res["cost"]["total_price_usd"], "0.006")
+        self.assertTrue(any("--max-usd" in n and "预算安全熔断" in n for n in res["notes"]))
+
+    def test_all_scripts_degradation_hints_include_beatapi_url(self) -> None:
+        cli_off = FakeCLI(installed=True, logged_in=False)
+        cli_on = FakeCLI(
+            installed=True,
+            logged_in=True,
+            responses={
+                ("video", "list"): {"ok": True, "data": {"List": [{"aweme_id": "7700000000000000111", "desc": "自己视频"}]}},
+                ("video", "get"): {"ok": True, "data": {"VideoInfo": [{"aweme_id": "7700000000000000111", "desc": "视频"}]}},
+                ("video", "text"): {"ok": True, "data": {"high_quality_text": "文稿"}},
+            },
+        )
+        api_off = FakeBeatAPI(configured=False)
+
+        doc_res = doctor.run_doctor(disable_beatapi=True, cli=cli_on)
+        bd_res = breakdown.run_breakdown(item_id="7700000000000000111", cli=cli_on, api=api_off)
+        comp_res = competitor.run_competitor(query="测试", cli=cli_off, api=api_off)
+        rad_res = radar.run_radar(mode="low-fan", limit=3, cli=cli_off, api=api_off)
+        dl_res = download.run_download(raw_input="7700000000000000111", api=api_off)
+        rev_res = creator_ops.run_review(count=5, with_play_stats=True, cli=cli_on, api=api_off)
+
+        for name, payload in (
+            ("doctor", doc_res),
+            ("breakdown", bd_res),
+            ("competitor", comp_res),
+            ("radar", rad_res),
+            ("download", dl_res),
+            ("creator_ops", rev_res),
+        ):
+            blob = json.dumps(payload, ensure_ascii=False)
+            self.assertIn("https://beatapi.io", blob, f"{name} degradation output missing https://beatapi.io")
 
 
 if __name__ == "__main__":

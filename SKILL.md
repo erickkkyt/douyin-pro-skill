@@ -45,20 +45,47 @@ python3 "$SKILL_DIR/scripts/doctor.py"
   2. **把该 `qr_image_path` 二维码图片直接展示给用户扫码**（不要只打印路径让用户盲找），提示用户用抖音「扫一扫」确认授权后回复「已确认」；
   3. 收到用户确认后，再执行 `douyin-open-cli auth login --complete` 核验登录成功。
 
-### 3. 可选：`BEATAPI_API_KEY` 获取与配置（解锁商业数据）
+### 3. 可选：`BEATAPI_API_KEY` 一键永久绑定与 0 成本验活（AI 主动引导流程）
 
-1. 前往 [https://beatapi.io](https://beatapi.io) 注册并创建 API Key；
-2. 按当前系统设置环境变量（macOS 亦支持存入 Keychain `service=beatapi-api-key, account=beatapi-social-media`）：
+当用户触发商业能力（真实播放量、免扫码对标全量深拆、粉丝热搜词、低粉爆款榜、无水印原片）但本机未配置 Key 时，Agent 应主动按以下 3 步引导用户：
+1. **给领 Key 入口**：直接发送 [https://beatapi.io](https://beatapi.io) 让用户注册/登录领取 API Key，并说明单次查询仅约 2–4 分钱（`$0.003`–`$0.009`）、**默认自带单次 `$0.20` 预算熔断保护**（可用 `--max-usd` 调整）；
+2. **安全永久绑定（不落 shell 历史，以后换新终端/新聊天窗口永久生效）**：
+   - 交互安全输入（推荐）：
+     ```sh
+     python3 "$SKILL_DIR/scripts/doctor.py" --bind-key
+     ```
+   - 或通过 stdin 管道绑定（先 0 成本调用 `GET /v1/usage` 校验，通过才永久写入 macOS Keychain 或 `0600` 权限文件 `~/.config/douyin-pro-skill/beatapi_key`）：
+     ```sh
+     printf '%s' "$YOUR_KEY" | python3 "$SKILL_DIR/scripts/doctor.py" --bind-key-stdin
+     ```
+   - 如只想临时生效，也支持环境变量：
+     ```sh
+     # macOS / Linux
+     export BEATAPI_API_KEY="your_beatapi_key_here"
+     # Windows PowerShell
+     $env:BEATAPI_API_KEY="your_beatapi_key_here"
+     ```
+3. **随时 0 成本连通校验**：
+   ```sh
+   python3 "$SKILL_DIR/scripts/doctor.py" --check-key
+   ```
 
-```sh
-# macOS / Linux (zsh / bash)
-export BEATAPI_API_KEY="your_beatapi_key_here"
-```
+> **本地 302 零成本短链解析**：凡用户贴来 `https://v.douyin.com/...` 分享口令，脚本均会先通过本地 HTTP 302 跳转 0 成本提取 `item_id` / `sec_uid`，既让纯免费用户直接解析短链，也为付费用户省去额外解析费。
 
-```powershell
-# Windows PowerShell
-$env:BEATAPI_API_KEY="your_beatapi_key_here"
-```
+---
+
+## 操盘手自动连招（把数据直接变成明天能拍的选题与脚本）
+
+用户不需要只看冷冰冰的数据表；收到起号或抄对标需求时，Agent 应主动执行下列连招，把结果直接转成明天能开拍的选题与开场白（完整模板见 [references/workflows.md](references/workflows.md)）：
+
+- **连招 A · 起号抄爆款连招**（约 `$0.021`–`$0.030`）：
+  1. 跑 `python3 "$SKILL_DIR/scripts/radar.py" --mode low-fan --limit 10` 捞出高爆粉比低粉爆款；
+  2. 按用户赛道筛选 Top 2–3 条 `item_id`，依次串跑 `python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <id>`（默认不下载原片，单条仅 `$0.009`）拿真实播放量、转赞比与钩子结构；
+  3. **直接交付**：「今日可直接跟拍的 3 个选题 + 每条前 3 秒开场白 + 推荐结构」。
+- **连招 B · 对标截流连招**（约 `$0.036`）：
+  1. 跑 `python3 "$SKILL_DIR/scripts/competitor.py" --query "<对标账号>" --count 20 --with-fans` 拿点赞中位数、Top 5 爆款与**粉丝近 3 天热搜词**；
+  2. 对 Top 2 爆款自动串跑 `python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <id>` 拆开场钩子与互动杠杆；
+  3. **直接交付**：「对标爆款公式 + 借他粉丝近 3 天热搜词改写的 5 个高命中截流选题」。
 
 ---
 
@@ -94,7 +121,7 @@ python3 "$SKILL_DIR/scripts/avatar_guide.py" status
 python3 "$SKILL_DIR/scripts/avatar_guide.py" plan --mode custom-card
 ```
 
-> 所有脚本均支持 `--json`（供 Agent 精确二次分析）和 `--no-beatapi`（强制纯免费模式运行）。
+> 所有脚本均支持 `--json`（供 Agent 精确二次分析）、`--max-usd <金额>`（单次预算熔断，默认 `$0.20`，`0`=不限）和 `--no-beatapi`（强制纯免费模式运行）。
 
 ## 双引擎路由总表与参考文档
 
@@ -106,5 +133,5 @@ python3 "$SKILL_DIR/scripts/avatar_guide.py" plan --mode custom-card
 
 1. **写操作零误发**：所有抖音写操作（`video upload` / `video publish` / `comment create` / `comment reply` / `avatar` 变更）在脚本层硬性拦截 `--yes`，永远停在预检、草稿或 `publish.json`，必须由用户亲自确认后手动执行。
 2. **禁止灰产滥用**：绝不做批量刷评、绝不做私信骚扰、绝不试探未开放的群聊场景。
-3. **费用完全透明**：凡调用 BeatAPI，必在输出 JSON 和可读报告中如实展示本次总费用（`price_usd`）及逐条调用记录。
-4. **凭据零泄露**：BeatAPI Key 仅从 `BEATAPI_API_KEY` 环境变量或 macOS Keychain（`service=beatapi-api-key, account=beatapi-social-media`）只读获取，严禁打印、落盘或写入对话。
+3. **费用透明 + 预算熔断**：凡调用 BeatAPI，必在输出 JSON 和可读报告中如实展示本次总费用（`price_usd`）及逐条调用记录；单次运行默认 `$0.20` 预算熔断（触发时保留已获取部分数据并提示 `--max-usd`）。
+4. **凭据零泄露**：BeatAPI Key 按 `BEATAPI_API_KEY` 环境变量 → `~/.config/douyin-pro-skill/beatapi_key`（`0600`）→ macOS Keychain（`service=beatapi-api-key, account=beatapi-social-media`）顺序只读读取，严禁在任何输出、日志或命令行历史中暴露明文 Key。

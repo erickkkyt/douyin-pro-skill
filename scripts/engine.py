@@ -28,9 +28,28 @@ import uuid
 
 
 DEFAULT_BEATAPI_BASE = "https://api.beatapi.io"
+BEATAPI_SIGNUP_URL = "https://beatapi.io"
 KEYCHAIN_SERVICE = "beatapi-api-key"
 KEYCHAIN_ACCOUNT = "beatapi-social-media"
 USER_AGENT = "douyin-pro-skill/1.0"
+SHORT_URL_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+DEFAULT_MAX_USD = Decimal("0.20")
+BEATAPI_BIND_HINT = (
+    '前往 https://beatapi.io 获取 API Key，并运行 `python3 "$SKILL_DIR/scripts/doctor.py" --bind-key` 一键永久绑定。'
+)
+
+# Conservative per-action USD estimates used for pre-call budget circuit breaking.
+ACTION_ESTIMATED_USD: dict[str, Decimal] = {
+    "douyin.app.v3.fetch_video_high_quality_play_url": Decimal("0.015"),
+    "douyin.xingtu_v2.get_item_play_count": Decimal("0.006"),
+    "douyin.xingtu_v2.multi_get_item_stats": Decimal("0.010"),
+    "douyin.search.fetch_video_search_v1": Decimal("0.030"),
+    "douyin.search.fetch_video_search_v2": Decimal("0.030"),
+}
+DEFAULT_ESTIMATED_ACTION_USD = Decimal("0.003")
 
 URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？】）]+")
 VIDEO_ID_PATTERNS = [
@@ -87,6 +106,31 @@ class WriteGuardError(EngineError):
     """Raised when code attempts to execute a write action automatically."""
 
 
+class BudgetLimitError(EngineError):
+    """Raised when a single run hits its configured BeatAPI USD budget limit."""
+
+    def __init__(self, message: str, *, max_usd: str, spent_usd: str, action: str) -> None:
+        super().__init__(message)
+        self.max_usd = max_usd
+        self.spent_usd = spent_usd
+        self.action = action
+
+
+def resolve_max_usd(explicit: float | int | str | Decimal | None = None) -> Decimal | None:
+    """Resolve per-run USD budget limit. Returns None when unlimited (<= 0)."""
+    raw: Any = explicit
+    if raw is None:
+        env_val = os.environ.get("DOUYIN_PRO_MAX_USD", "").strip()
+        raw = env_val if env_val else DEFAULT_MAX_USD
+    try:
+        dec = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        return DEFAULT_MAX_USD
+    if dec <= 0:
+        return None
+    return dec
+
+
 @dataclasses.dataclass
 class APICallRecord:
     action: str
@@ -99,10 +143,13 @@ class APICallRecord:
 
 
 class CostTracker:
-    """Tracks BeatAPI calls and exact USD cost for transparent reporting."""
+    """Tracks BeatAPI calls, exact USD cost, and enforces per-run budget limits."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_usd: float | int | str | Decimal | None = None) -> None:
         self.calls: list[APICallRecord] = []
+        self.max_usd: Decimal | None = resolve_max_usd(max_usd)
+        self.budget_tripped: bool = False
+        self.budget_message: str | None = None
 
     def record(
         self,
@@ -165,6 +212,31 @@ class CostTracker:
         return text
 
     @property
+    def max_usd_str(self) -> str | None:
+        if self.max_usd is None:
+            return None
+        return format(self.max_usd, ".2f") if self.max_usd >= Decimal("0.01") else format(self.max_usd, ".3f")
+
+    def check_budget(self, action: str) -> None:
+        """Raise BudgetLimitError before calling an action if budget would be exceeded."""
+        if self.max_usd is None:
+            return
+        est = ACTION_ESTIMATED_USD.get(action, DEFAULT_ESTIMATED_ACTION_USD)
+        if self.total_usd >= self.max_usd or (self.total_usd + est > self.max_usd):
+            self.budget_tripped = True
+            msg = (
+                f"已触发单次预算安全熔断（上限 ${self.max_usd_str}，当前已消耗 ${self.total_usd_str}），"
+                "如需更大批量请显式加 `--max-usd <金额>`。"
+            )
+            self.budget_message = msg
+            raise BudgetLimitError(
+                msg,
+                max_usd=self.max_usd_str or "",
+                spent_usd=self.total_usd_str,
+                action=action,
+            )
+
+    @property
     def actions_used(self) -> list[str]:
         return [c.action for c in self.calls]
 
@@ -172,27 +244,48 @@ class CostTracker:
         return {
             "total_calls": len(self.calls),
             "total_price_usd": self.total_usd_str,
+            "max_usd": self.max_usd_str,
+            "budget_tripped": self.budget_tripped,
             "actions": [dataclasses.asdict(c) for c in self.calls],
         }
 
     def human_summary(self) -> str:
+        budget_note = f" | 预算上限：${self.max_usd_str}" if self.max_usd_str else " | 预算上限：不限"
         if not self.calls:
-            return "BeatAPI 费用：$0.000（未调用商业 API，本次为 100% 免费运行）"
+            return f"BeatAPI 费用：$0.000（未调用商业 API，本次为 100% 免费运行）"
         action_parts = [f"{c.action} (${c.price_usd})" for c in self.calls]
-        return f"BeatAPI 费用：${self.total_usd_str}（{len(self.calls)} 次调用：{', '.join(action_parts)}）"
+        return f"BeatAPI 费用：${self.total_usd_str}（{len(self.calls)} 次调用：{', '.join(action_parts)}）{budget_note}"
 
 
-def resolve_beatapi_key(*, allow_keychain: bool = True, disabled: bool = False) -> tuple[str | None, str]:
+def default_key_file() -> Path:
+    return Path.home() / ".config" / "douyin-pro-skill" / "beatapi_key"
+
+
+def resolve_beatapi_key(
+    *,
+    allow_keychain: bool = True,
+    disabled: bool = False,
+    key_file: Path | None = None,
+) -> tuple[str | None, str]:
     """Resolve BeatAPI key without ever printing it.
 
+    Order: BEATAPI_API_KEY env -> ~/.config/douyin-pro-skill/beatapi_key -> macOS Keychain.
     Returns `(key_or_none, source)` where source is one of:
-    `disabled`, `env`, `keychain`, `missing`.
+    `disabled`, `env`, `file`, `keychain`, `missing`.
     """
     if disabled or os.environ.get("DOUYIN_PRO_DISABLE_BEATAPI", "").strip() in {"1", "true", "yes"}:
         return None, "disabled"
     env_val = os.environ.get("BEATAPI_API_KEY", "").strip()
     if env_val:
         return env_val, "env"
+    cfg_path = key_file if key_file is not None else default_key_file()
+    if cfg_path.is_file():
+        try:
+            file_val = cfg_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if file_val:
+                return file_val, "file"
+        except OSError:
+            pass
     if allow_keychain and sys.platform == "darwin" and shutil.which("security"):
         result = subprocess.run(
             [
@@ -211,6 +304,172 @@ def resolve_beatapi_key(*, allow_keychain: bool = True, disabled: bool = False) 
         if result.returncode == 0 and result.stdout.strip():
             return result.stdout.strip(), "keychain"
     return None, "missing"
+
+
+def save_beatapi_key(
+    api_key: str,
+    *,
+    storage: str = "auto",
+    key_file: Path | None = None,
+) -> dict[str, Any]:
+    """Persist BeatAPI key securely (never returning or printing the raw key)."""
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        raise EngineError("BeatAPI Key 不能为空。")
+
+    use_keychain = (
+        storage == "keychain"
+        or (storage == "auto" and key_file is None and sys.platform == "darwin" and bool(shutil.which("security")))
+    )
+    if use_keychain:
+        if sys.platform != "darwin" or not shutil.which("security"):
+            raise EngineError("当前系统不支持 macOS Keychain，请改用 `--storage file`。")
+        proc = subprocess.run(
+            [
+                "security",
+                "add-generic-password",
+                "-U",
+                "-a",
+                KEYCHAIN_ACCOUNT,
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-w",
+                cleaned,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise EngineError(f"写入 macOS Keychain 失败：{proc.stderr.strip() or 'unknown error'}")
+        return {
+            "saved": True,
+            "storage": "keychain",
+            "location": f"macOS Keychain (service={KEYCHAIN_SERVICE}, account={KEYCHAIN_ACCOUNT})",
+        }
+
+    cfg_path = key_file if key_file is not None else default_key_file()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cfg_path.parent, 0o700)
+    except OSError:
+        pass
+    cfg_path.write_text(cleaned + "\n", encoding="utf-8")
+    try:
+        os.chmod(cfg_path, 0o600)
+    except OSError:
+        pass
+    return {
+        "saved": True,
+        "storage": "file",
+        "location": str(cfg_path),
+    }
+
+
+def clear_beatapi_key(*, storage: str = "all", key_file: Path | None = None) -> dict[str, Any]:
+    """Remove persisted BeatAPI key from local file and/or macOS Keychain."""
+    removed: list[str] = []
+    if storage in {"all", "file"}:
+        cfg_path = key_file if key_file is not None else default_key_file()
+        if cfg_path.is_file():
+            cfg_path.unlink()
+            removed.append(f"file:{cfg_path}")
+    if storage in {"all", "keychain"} and sys.platform == "darwin" and shutil.which("security"):
+        proc = subprocess.run(
+            [
+                "security",
+                "delete-generic-password",
+                "-a",
+                KEYCHAIN_ACCOUNT,
+                "-s",
+                KEYCHAIN_SERVICE,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            removed.append(f"keychain:{KEYCHAIN_SERVICE}/{KEYCHAIN_ACCOUNT}")
+    return {"cleared": bool(removed), "removed": removed}
+
+
+def check_beatapi_auth(
+    *,
+    api_key: str | None = None,
+    api_base: str | None = None,
+    timeout: int = 15,
+    key_file: Path | None = None,
+) -> dict[str, Any]:
+    """Zero-cost BeatAPI connectivity & auth check via GET /v1/usage (never echoes key)."""
+    if api_key is not None:
+        resolved_key = api_key.strip() or None
+        source = "input" if resolved_key else "missing"
+    else:
+        resolved_key, source = resolve_beatapi_key(key_file=key_file)
+
+    base = (api_base or os.environ.get("BEATAPI_API_BASE") or DEFAULT_BEATAPI_BASE).rstrip("/")
+    if not resolved_key:
+        return {
+            "authenticated": False,
+            "http_status": 0,
+            "key_source": source,
+            "endpoint": f"{base}/v1/usage",
+            "message": f"未检测到 BeatAPI Key。{BEATAPI_BIND_HINT}",
+        }
+
+    endpoint = f"{base}/v1/usage"
+    req = Request(
+        endpoint,
+        headers={
+            "Authorization": f"Bearer {resolved_key}",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+        method="GET",
+    )
+    http_status = 0
+    body: Any = {}
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            http_status = resp.status
+            raw = resp.read().decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw else {}
+    except HTTPError as exc:
+        http_status = exc.code
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            body = {"error": {"message": raw[:300]}}
+    except URLError as exc:
+        return {
+            "authenticated": False,
+            "http_status": 0,
+            "key_source": source,
+            "endpoint": endpoint,
+            "message": f"网络无法连接 BeatAPI：{exc.reason}",
+        }
+
+    ok = (
+        200 <= http_status < 300
+        and not (isinstance(body, dict) and body.get("error"))
+        and not (isinstance(body, dict) and str(body.get("status", "")).lower() in {"failed", "error"})
+    )
+    if ok:
+        return {
+            "authenticated": True,
+            "http_status": http_status,
+            "key_source": source,
+            "endpoint": endpoint,
+            "message": "BeatAPI Key 校验通过（0 成本连通验证成功）。",
+        }
+    return {
+        "authenticated": False,
+        "http_status": http_status,
+        "key_source": source,
+        "endpoint": endpoint,
+        "message": f"BeatAPI Key 校验失败 (HTTP {http_status})：{safe_error_message(body, '鉴权未通过')}",
+    }
 
 
 def safe_error_message(body: Any, fallback: str = "BeatAPI request failed") -> str:
@@ -237,6 +496,7 @@ class BeatAPIClient:
         api_key: str | None = None,
         api_base: str | None = None,
         tracker: CostTracker | None = None,
+        max_usd: float | int | str | Decimal | None = None,
         timeout: int = 45,
         disabled: bool = False,
     ) -> None:
@@ -246,7 +506,12 @@ class BeatAPIClient:
         else:
             self._api_key, self.key_source = resolve_beatapi_key(disabled=disabled)
         self.api_base = (api_base or os.environ.get("BEATAPI_API_BASE") or DEFAULT_BEATAPI_BASE).rstrip("/")
-        self.tracker = tracker if tracker is not None else CostTracker()
+        if tracker is not None:
+            self.tracker = tracker
+            if max_usd is not None:
+                self.tracker.max_usd = resolve_max_usd(max_usd)
+        else:
+            self.tracker = CostTracker(max_usd=max_usd)
         self.timeout = timeout
 
     @property
@@ -257,8 +522,9 @@ class BeatAPIClient:
         """Call a BeatAPI Social Data action and record its cost."""
         if not self._api_key:
             raise EngineError(
-                "BeatAPI key not configured. Set BEATAPI_API_KEY to unlock commercial Douyin data."
+                f"BeatAPI key not configured. {BEATAPI_BIND_HINT}"
             )
+        self.tracker.check_budget(action)
         endpoint = f"{self.api_base}/v1/social-data/call"
         payload = {"action": action, "params": params or {}}
         req = Request(
@@ -513,26 +779,76 @@ def is_short_douyin_url(url: str | None) -> bool:
     return host in {"v.douyin.com", "iesdouyin.com"} or host.endswith(".douyin.com")
 
 
+def resolve_short_url_local(url: str, *, timeout: int = 8) -> dict[str, Any]:
+    """Follow HTTP 302 redirects locally (zero API cost) to extract item_id or sec_uid."""
+    if not url or not url.startswith(("http://", "https://")):
+        return {"ok": False, "final_url": None, "item_id": None, "sec_uid": None, "error": "invalid_url"}
+
+    req = Request(
+        url,
+        headers={
+            "User-Agent": SHORT_URL_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        method="GET",
+    )
+    final_url: str | None = None
+    error: str | None = None
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+    except HTTPError as exc:
+        final_url = exc.headers.get("Location") or exc.geturl()
+        error = f"HTTP {exc.code}"
+    except Exception as exc:  # noqa: BLE001 — graceful silent fallback on any network/TLS error
+        error = str(exc)
+
+    item_id = extract_item_id(final_url or "")
+    sec_uid = extract_sec_uid(final_url or "")
+    return {
+        "ok": bool(item_id or sec_uid),
+        "final_url": final_url,
+        "item_id": item_id,
+        "sec_uid": sec_uid,
+        "error": error,
+    }
+
+
 def resolve_aweme_target(
     *,
     raw_input: str | None = None,
     item_id: str | None = None,
     api: BeatAPIClient | None = None,
 ) -> dict[str, Any]:
-    """Resolve user input (share text, URL, or numeric ID) into structured target."""
+    """Resolve user input (share text, URL, or numeric ID) into structured target.
+
+    Always attempts free local 302 redirect resolution before any paid BeatAPI call.
+    """
     resolved_id = extract_item_id(item_id or "") or extract_item_id(raw_input or "")
     url = extract_url(raw_input or "")
     share_detail: dict[str, Any] | None = None
+    resolved_via = "direct" if resolved_id else None
+    final_url: str | None = None
 
+    # Step 1: Free local 302 redirect resolution
+    if not resolved_id and url:
+        local_res = resolve_short_url_local(url)
+        final_url = local_res.get("final_url")
+        if local_res.get("item_id"):
+            resolved_id = str(local_res["item_id"])
+            resolved_via = "local_302"
+
+    # Step 2: Paid BeatAPI fallback only if local 302 did not yield item_id
     if not resolved_id and url and api and api.configured:
-        # Prefer web.get_aweme_id if we only need ID, or fetch_one_video_by_share_url
-        # to get both ID and full detail in a single call.
         try:
             resp = api.call("douyin.app.v3.fetch_one_video_by_share_url", {"share_url": url})
             share_detail = resp
             aweme = dig_aweme_detail(resp)
             if aweme and aweme.get("aweme_id"):
                 resolved_id = str(aweme["aweme_id"])
+                resolved_via = "beatapi_share_url"
+        except BudgetLimitError:
+            raise
         except EngineError:
             try:
                 id_resp = api.call("douyin.web.get_aweme_id", {"url": url})
@@ -541,13 +857,54 @@ def resolve_aweme_target(
                     candidate = candidate.get("aweme_id") or candidate.get("data")
                 if candidate and re.fullmatch(r"\d{15,22}", str(candidate)):
                     resolved_id = str(candidate)
+                    resolved_via = "beatapi_web_id"
+            except BudgetLimitError:
+                raise
             except EngineError:
                 pass
 
     return {
         "item_id": resolved_id,
         "share_url": url,
+        "final_url": final_url,
+        "resolved_via": resolved_via,
         "share_detail_response": share_detail,
+    }
+
+
+def resolve_sec_uid_target(
+    *,
+    sec_uid: str | None = None,
+    profile_url: str | None = None,
+    api: BeatAPIClient | None = None,
+) -> dict[str, Any]:
+    """Resolve sec_uid from direct ID or share URL (free local 302 first, BeatAPI fallback)."""
+    resolved_sec = extract_sec_uid(sec_uid or "") or extract_sec_uid(profile_url or "")
+    url = extract_url(profile_url or "") or (profile_url if (profile_url or "").startswith(("http://", "https://")) else None)
+    resolved_via = "direct" if resolved_sec else None
+    final_url: str | None = None
+
+    if not resolved_sec and url:
+        local_res = resolve_short_url_local(url)
+        final_url = local_res.get("final_url")
+        if local_res.get("sec_uid"):
+            resolved_sec = str(local_res["sec_uid"])
+            resolved_via = "local_302"
+
+    if not resolved_sec and url and api and api.configured:
+        sec_resp = api.call("douyin.web.get_sec_user_id", {"url": url})
+        val = sec_resp.get("data")
+        if isinstance(val, dict):
+            val = val.get("sec_user_id") or val.get("sec_uid") or val.get("data")
+        if isinstance(val, str) and val.strip():
+            resolved_sec = val.strip()
+            resolved_via = "beatapi_web_sec_uid"
+
+    return {
+        "sec_uid": resolved_sec,
+        "profile_url": url,
+        "final_url": final_url,
+        "resolved_via": resolved_via,
     }
 
 

@@ -117,26 +117,32 @@ def run_radar(
     limit: int = 10,
     date_window: int = 24,
     keyword: str = "",
+    max_usd: float | None = None,
     disable_beatapi: bool = False,
     cli: engine.DouyinCLIClient | None = None,
     api: engine.BeatAPIClient | None = None,
 ) -> dict[str, Any]:
     cli = cli or engine.DouyinCLIClient()
-    tracker = api.tracker if api is not None else engine.CostTracker()
-    api = api or engine.BeatAPIClient(tracker=tracker, disabled=disable_beatapi)
+    tracker = api.tracker if api is not None else engine.CostTracker(max_usd=max_usd)
+    if api is not None and max_usd is not None:
+        tracker.max_usd = engine.resolve_max_usd(max_usd)
+    api = api or engine.BeatAPIClient(tracker=tracker, max_usd=max_usd, disabled=disable_beatapi)
 
     engines_used: list[str] = []
     notes: list[str] = []
     sections: dict[str, Any] = {}
+    budget_tripped = False
 
     modes_to_run = ["low-fan", "high-play", "hot-topic"] if mode == "all" else [mode]
 
     for m in modes_to_run:
+        if budget_tripped:
+            break
         if m in BILLBOARD_ACTIONS:
             action, title = BILLBOARD_ACTIONS[m]
             if not api.configured:
                 notes.append(
-                    f"「{title}」需要 BeatAPI 商业接口（约 $0.003/次）；未配置 `BEATAPI_API_KEY` 时可先改用 `--mode keyword --keyword <行业词>` 跑免费 CLI V3 搜索。"
+                    f"「{title}」需要 BeatAPI 商业接口（约 $0.003/次）；未配置 Key 时可先改用 `--mode keyword --keyword <行业词>` 跑免费 CLI V3 搜索，或{engine.BEATAPI_BIND_HINT}"
                 )
                 continue
             if "beatapi" not in engines_used:
@@ -151,12 +157,15 @@ def run_radar(
             try:
                 resp = api.call(action, params)
                 sections[m] = {"title": title, "items": _normalize_billboard_items(resp, limit)}
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
             except engine.EngineError as exc:
                 notes.append(f"{title}拉取失败：{exc}")
 
         elif m == "hot-topic":
             if not api.configured:
-                notes.append("「抖音实时热点指数榜」需要配置 `BEATAPI_API_KEY`（约 $0.003/次）。")
+                notes.append(f"「抖音实时热点指数榜」需要配置 BeatAPI Key（约 $0.003/次）：{engine.BEATAPI_BIND_HINT}")
                 continue
             if "beatapi" not in engines_used:
                 engines_used.append("beatapi")
@@ -166,6 +175,9 @@ def run_radar(
                     "title": "抖音实时热点指数榜",
                     "items": _normalize_hot_topics(resp, limit),
                 }
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
             except engine.EngineError as exc:
                 notes.append(f"抖音实时热点指数拉取失败：{exc}")
 
@@ -230,6 +242,10 @@ def run_radar(
                             search_items = parsed
                             search_source = label
                             break
+                    except engine.BudgetLimitError as exc:
+                        budget_tripped = True
+                        notes.append(str(exc))
+                        break
                     except engine.EngineError as exc:
                         notes.append(f"{label} 调用失败，尝试备用接口：{exc}")
 
@@ -239,7 +255,7 @@ def run_radar(
                         "title": f"全站视频关键词搜索 · {keyword}",
                         "items": search_items,
                     }
-                else:
+                elif not budget_tripped:
                     notes.append("全站视频搜索未返回有效视频，已降级尝试 BeatAPI 低粉爆款榜关键词筛选。")
                     try:
                         resp = api.call(
@@ -250,10 +266,13 @@ def run_radar(
                             "title": f"低粉爆款榜关键词筛选 · {keyword}",
                             "items": _normalize_billboard_items(resp, limit),
                         }
+                    except engine.BudgetLimitError as exc:
+                        budget_tripped = True
+                        notes.append(str(exc))
                     except engine.EngineError as exc:
                         notes.append(f"低粉爆款榜关键词筛选失败：{exc}")
             else:
-                notes.append("免费关键词搜索需先登录 `douyin-open-cli auth login`，或配置 `BEATAPI_API_KEY`。")
+                notes.append(f"免费关键词搜索需先登录 `douyin-open-cli auth login`，或{engine.BEATAPI_BIND_HINT}")
 
     status = "ok" if sections else "degraded"
     return {
@@ -325,6 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=10, help="每类返回条数（默认 10）")
     parser.add_argument("--date-window", type=int, choices=[1, 24, 72, 168], default=24, help="榜单时间窗口小时数（1/24/72/168）")
     parser.add_argument("--keyword", default="", help="过滤或搜索关键词")
+    parser.add_argument("--max-usd", type=float, default=None, help="单次运行 BeatAPI 预算上限（美元，默认 0.20，0=不限）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     parser.add_argument("--no-beatapi", action="store_true", help="禁用 BeatAPI（模拟免费 CLI 降级模式）")
     return parser
@@ -337,6 +357,7 @@ def main() -> int:
         limit=args.limit,
         date_window=args.date_window,
         keyword=args.keyword,
+        max_usd=args.max_usd,
         disable_beatapi=args.no_beatapi,
     )
     engine.print_output(res, render_human(res), args.json)

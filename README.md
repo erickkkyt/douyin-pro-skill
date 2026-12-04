@@ -56,10 +56,20 @@ npx skills add erickkkyt/douyin-pro-skill
 
 ---
 
-### 获取与配置 `BEATAPI_API_KEY`（两步解锁商业数据）
+### 获取并一键永久绑定 `BEATAPI_API_KEY`（两步解锁商业数据）
 
-1. **获取 Key**：前往 [https://beatapi.io](https://beatapi.io) 注册账号并在控制台创建一个 API Key；
-2. **写入环境变量**（按系统任选其一；macOS 亦支持存入 Keychain `service=beatapi-api-key, account=beatapi-social-media`）：
+1. **获取 Key**：前往 [https://beatapi.io](https://beatapi.io) 注册账号并在控制台创建一个 API Key（单次查询仅约 2–4 分钱，且脚本内置默认 `$0.20` 单次预算安全熔断，可通过 `--max-usd` 调节）；
+2. **一键安全永久绑定**（先 0 成本调用 `GET /v1/usage` 校验，通过后自动持久化：macOS 存 Keychain、Linux/Windows 存 `0600` 权限文件 `~/.config/douyin-pro-skill/beatapi_key`，换新终端/新聊天窗口永久生效，绝不落入命令历史）：
+
+```sh
+# 推荐：交互式隐藏输入并 0 成本验活绑定
+python3 ~/.agents/skills/douyin-pro-skill/scripts/doctor.py --bind-key
+
+# 或通过 stdin 管道绑定（适合自动化 / AI 助手引导）
+printf '%s' "$YOUR_KEY" | python3 ~/.agents/skills/douyin-pro-skill/scripts/doctor.py --bind-key-stdin
+```
+
+如只想当前终端临时生效，也可以设置环境变量：
 
 ```sh
 # macOS / Linux (zsh / bash)
@@ -71,11 +81,14 @@ export BEATAPI_API_KEY="your_beatapi_key_here"
 $env:BEATAPI_API_KEY="your_beatapi_key_here"
 ```
 
-3. **一键体检验证**：
+3. **0 成本在线校验与体检**：
 
 ```sh
+python3 ~/.agents/skills/douyin-pro-skill/scripts/doctor.py --check-key
 python3 ~/.agents/skills/douyin-pro-skill/scripts/doctor.py
 ```
+
+> **内置 0 成本本地短链 302 解析**：直接粘贴抖音 App 复制的 `https://v.douyin.com/...` 分享口令，脚本会自动先在本地跟踪 302 重定向提取 `item_id` / `sec_uid`，纯免费用户也能直解短链，付费用户也能省去额外解析费用。
 
 ---
 
@@ -143,7 +156,8 @@ python3 scripts/avatar_guide.py plan --mode custom-card
 
 ## 安全红线与工程设计
 
-- **零凭据硬编码**：不落盘、不打印任何 API Key、Cookie 或个人私密数据。
+- **零凭据硬编码 & 安全持久化**：按 `BEATAPI_API_KEY` 环境变量 → `~/.config/douyin-pro-skill/beatapi_key`（`0600`）→ macOS Keychain 顺序读取，不落盘、不打印任何明文 Key、Cookie 或个人私密数据。
+- **单次运行预算熔断**：默认 `$0.20` 单次上限（`DOUYIN_PRO_MAX_USD` 或 `--max-usd` 可调，`0`=不限）；触达上限时自动熔断并保留已拉取的全部数据，绝不静默超支。
 - **写操作底层熔断**：`scripts/engine.py` 中的 `DouyinCLIClient.run_readonly()` 对任何写命令或含 `--yes` 的调用直接抛出 `WriteGuardError`，强制交由人类确认后再手动执行。
 - **零外部依赖**：纯 Python 3.9+ 标准库，随时运行 `python3 -m unittest discover -s tests -v` 验证全套路由与安全门禁。
 

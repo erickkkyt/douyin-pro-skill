@@ -190,13 +190,16 @@ def run_competitor(
     with_fans: bool = False,
     portrait_options: list[int] | None = None,
     with_play_stats: bool = False,
+    max_usd: float | None = None,
     disable_beatapi: bool = False,
     cli: engine.DouyinCLIClient | None = None,
     api: engine.BeatAPIClient | None = None,
 ) -> dict[str, Any]:
     cli = cli or engine.DouyinCLIClient()
-    tracker = api.tracker if api is not None else engine.CostTracker()
-    api = api or engine.BeatAPIClient(tracker=tracker, disabled=disable_beatapi)
+    tracker = api.tracker if api is not None else engine.CostTracker(max_usd=max_usd)
+    if api is not None and max_usd is not None:
+        tracker.max_usd = engine.resolve_max_usd(max_usd)
+    api = api or engine.BeatAPIClient(tracker=tracker, max_usd=max_usd, disabled=disable_beatapi)
 
     notes: list[str] = []
     engines_used: list[str] = []
@@ -206,23 +209,21 @@ def run_competitor(
     fans_portraits: dict[str, Any] = {}
     fans_interest_topics: list[Any] = []
     fans_similar_accounts: list[Any] = []
+    budget_tripped = False
 
-    resolved_sec_uid = engine.extract_sec_uid(sec_uid or "") or engine.extract_sec_uid(profile_url or "")
+    try:
+        sec_target = engine.resolve_sec_uid_target(sec_uid=sec_uid, profile_url=profile_url, api=api)
+    except engine.BudgetLimitError as exc:
+        budget_tripped = True
+        notes.append(str(exc))
+        sec_target = {"sec_uid": engine.extract_sec_uid(sec_uid or "") or engine.extract_sec_uid(profile_url or ""), "resolved_via": None}
+    resolved_sec_uid = sec_target.get("sec_uid")
+    if sec_target.get("resolved_via") == "local_302":
+        notes.append("已通过本地 302 跳转 0 成本解析出对标主页 sec_uid（省去链接解析 API 费用）。")
 
     # Commercial path via BeatAPI (no QR login required)
-    if api.configured:
+    if api.configured and not budget_tripped:
         engines_used.append("beatapi")
-        if not resolved_sec_uid and profile_url:
-            url = engine.extract_url(profile_url) or profile_url
-            try:
-                sec_resp = api.call("douyin.web.get_sec_user_id", {"url": url})
-                val = sec_resp.get("data")
-                if isinstance(val, dict):
-                    val = val.get("sec_user_id") or val.get("sec_uid") or val.get("data")
-                if isinstance(val, str) and val.strip():
-                    resolved_sec_uid = val.strip()
-            except engine.EngineError as exc:
-                notes.append(f"主页链接解析 sec_uid 失败：{exc}")
 
         if not resolved_sec_uid and query:
             hot_candidates: list[dict[str, Any]] = []
@@ -232,13 +233,16 @@ def run_competitor(
                 hot_candidates = [
                     c for item in raw_hot if (c := _normalize_user_candidate(item, "热榜账号库")) is not None
                 ]
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
             except engine.EngineError as exc:
                 notes.append(f"热榜账号搜索失败，将尝试全量用户搜索兜底：{exc}")
 
             has_exact_hot = any(_is_exact_account_match(u, query) for u in hot_candidates)
             all_candidates = list(hot_candidates)
 
-            if not hot_candidates or (not has_exact_hot and len(hot_candidates) < 3):
+            if not budget_tripped and (not hot_candidates or (not has_exact_hot and len(hot_candidates) < 3)):
                 fallback_candidates: list[dict[str, Any]] = []
                 for action_name, params, label in (
                     (
@@ -258,6 +262,10 @@ def run_competitor(
                         if parsed_users:
                             fallback_candidates = parsed_users
                             break
+                    except engine.BudgetLimitError as exc:
+                        budget_tripped = True
+                        notes.append(str(exc))
+                        break
                     except engine.EngineError as exc:
                         notes.append(f"{label}调用失败：{exc}")
 
@@ -283,10 +291,10 @@ def run_competitor(
                 notes.append(
                     f"账号定位命中渠道：{match_source}（匹配「{best.get('nick_name') or query}」，候选 {len(all_candidates)} 个）。"
                 )
-            else:
+            elif not budget_tripped:
                 notes.append(f"热榜账号库与全量用户搜索均未找到「{query}」，建议直接传对标主页链接或 `--sec-uid`。")
 
-        if resolved_sec_uid:
+        if resolved_sec_uid and not budget_tripped:
             account.setdefault("sec_uid", resolved_sec_uid)
             sort_type = 1 if sort == "hot" else 0
             fetched_raw: list[dict[str, Any]] = []
@@ -307,6 +315,10 @@ def run_competitor(
                             "channel": active_channel,
                         },
                     )
+                except engine.BudgetLimitError as exc:
+                    budget_tripped = True
+                    notes.append(str(exc))
+                    break
                 except engine.EngineError as exc:
                     notes.append(f"主页作品拉取失败：{exc}")
                     break
@@ -330,7 +342,7 @@ def run_competitor(
             if videos and not account.get("nick_name"):
                 account["nick_name"] = videos[0].get("author_nickname")
 
-            if with_play_stats and videos:
+            if with_play_stats and videos and not budget_tripped:
                 ids = [v["aweme_id"] for v in videos[:20] if v.get("aweme_id")]
                 if ids:
                     try:
@@ -348,10 +360,13 @@ def run_competitor(
                             w = engine.to_int(st.get("watch_cnt")) if isinstance(st, dict) else None
                             if w is not None:
                                 v["play_count"] = w
+                    except engine.BudgetLimitError as exc:
+                        budget_tripped = True
+                        notes.append(str(exc))
                     except engine.EngineError as exc:
                         notes.append(f"批量真实播放量补全失败：{exc}")
 
-            if with_fans:
+            if with_fans and not budget_tripped:
                 try:
                     w_resp = api.call(
                         "douyin.billboard.fetch_hot_account_fans_interest_search_list",
@@ -363,11 +378,16 @@ def run_competitor(
                         for w in raw_words[:15]
                         if isinstance(w, dict) and w.get("word")
                     ]
+                except engine.BudgetLimitError as exc:
+                    budget_tripped = True
+                    notes.append(str(exc))
                 except engine.EngineError as exc:
                     notes.append(f"粉丝近 3 天热搜词拉取失败：{exc}")
 
                 opts = portrait_options or [2]
                 for opt in opts:
+                    if budget_tripped:
+                        break
                     label = PORTRAIT_OPTIONS.get(opt, f"option_{opt}")
                     try:
                         p_resp = api.call(
@@ -375,38 +395,50 @@ def run_competitor(
                             {"sec_uid": resolved_sec_uid, "option": opt},
                         )
                         fans_portraits[label] = _normalize_portrait(p_resp.get("data"))
+                    except engine.BudgetLimitError as exc:
+                        budget_tripped = True
+                        notes.append(str(exc))
+                        break
                     except engine.EngineError as exc:
                         notes.append(f"粉丝画像（{label}）拉取失败：{exc}")
 
-                try:
-                    t_resp = api.call(
-                        "douyin.billboard.fetch_hot_account_fans_interest_topic_list",
-                        {"sec_uid": resolved_sec_uid},
-                    )
-                    raw_topics = _extract_list_field(t_resp, "topic_list", "list")[:10]
-                    fans_interest_topics = [_normalize_topic(t) for t in raw_topics]
-                except engine.EngineError as exc:
-                    notes.append(f"粉丝兴趣话题拉取失败：{exc}")
+                if not budget_tripped:
+                    try:
+                        t_resp = api.call(
+                            "douyin.billboard.fetch_hot_account_fans_interest_topic_list",
+                            {"sec_uid": resolved_sec_uid},
+                        )
+                        raw_topics = _extract_list_field(t_resp, "topic_list", "list")[:10]
+                        fans_interest_topics = [_normalize_topic(t) for t in raw_topics]
+                    except engine.BudgetLimitError as exc:
+                        budget_tripped = True
+                        notes.append(str(exc))
+                    except engine.EngineError as exc:
+                        notes.append(f"粉丝兴趣话题拉取失败：{exc}")
 
-                try:
-                    a_resp = api.call(
-                        "douyin.billboard.fetch_hot_account_fans_interest_account_list",
-                        {"sec_uid": resolved_sec_uid},
-                    )
-                    raw_accs = _extract_list_field(a_resp, "user_list", "account_list", "list")
-                    fans_similar_accounts = [
-                        {
-                            "nick_name": a.get("nick_name") or a.get("nickname"),
-                            "fans_cnt": a.get("fans_cnt") or a.get("follower_count"),
-                            "sec_uid": a.get("sec_uid") or a.get("user_id"),
-                        }
-                        for a in raw_accs[:10]
-                        if isinstance(a, dict)
-                    ]
-                except engine.EngineError as exc:
-                    notes.append(f"粉丝相似关注账号拉取失败：{exc}")
+                if not budget_tripped:
+                    try:
+                        a_resp = api.call(
+                            "douyin.billboard.fetch_hot_account_fans_interest_account_list",
+                            {"sec_uid": resolved_sec_uid},
+                        )
+                        raw_accs = _extract_list_field(a_resp, "user_list", "account_list", "list")
+                        fans_similar_accounts = [
+                            {
+                                "nick_name": a.get("nick_name") or a.get("nickname"),
+                                "fans_cnt": a.get("fans_cnt") or a.get("follower_count"),
+                                "sec_uid": a.get("sec_uid") or a.get("user_id"),
+                            }
+                            for a in raw_accs[:10]
+                            if isinstance(a, dict)
+                        ]
+                    except engine.BudgetLimitError as exc:
+                        budget_tripped = True
+                        notes.append(str(exc))
+                    except engine.EngineError as exc:
+                        notes.append(f"粉丝相似关注账号拉取失败：{exc}")
 
-    else:
+    elif not api.configured:
         # Free fallback via official CLI V3 search
         cli_auth = cli.auth_status()
         if cli_auth["installed"] and cli_auth["logged_in"] and query:
@@ -418,11 +450,11 @@ def run_competitor(
                 videos = [engine.normalize_aweme(item) for item in raw_vids if isinstance(item, dict)]
             account = {"nick_name": query, "cli_user_search_ok": bool(u_resp.get("ok"))}
             notes.append(
-                "当前为免费 CLI 降级模式：仅通过 V3 搜索返回公开关键词样本；配 `BEATAPI_API_KEY` 可免扫码拉完整主页作品、粉丝近 3 天热搜词、粉丝画像与相似对标。"
+                f"当前为免费 CLI 降级模式：仅通过 V3 搜索返回公开关键词样本；如需免扫码拉完整主页作品、粉丝近 3 天热搜词与粉丝画像，请{engine.BEATAPI_BIND_HINT}"
             )
         else:
             notes.append(
-                "未配置 BEATAPI_API_KEY 且官方 CLI 未登录：请配置 `BEATAPI_API_KEY`（推荐，免扫码全量深拆），或先运行 `douyin-open-cli auth login` 使用免费搜索样本模式。"
+                f"未配置 BeatAPI Key 且官方 CLI 未登录：推荐{engine.BEATAPI_BIND_HINT}（免扫码全量深拆），或先运行 `douyin-open-cli auth login` 使用免费搜索样本模式。"
             )
 
     analytics = _compute_video_metrics(videos)
@@ -606,6 +638,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="粉丝画像维度，逗号分隔 1~8（1手机价格 2性别 3年龄 4省份 5城市 6城市线级 7手机品牌 8兴趣标签，默认 2）",
     )
     parser.add_argument("--with-play-stats", action="store_true", help="额外批量拉取前 20 条作品真实播放量")
+    parser.add_argument("--max-usd", type=float, default=None, help="单次运行 BeatAPI 预算上限（美元，默认 0.20，0=不限）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     parser.add_argument("--no-beatapi", action="store_true", help="禁用 BeatAPI（模拟免费 CLI 降级模式）")
     return parser
@@ -626,6 +659,7 @@ def main() -> int:
         with_fans=args.with_fans,
         portrait_options=args.portrait_options,
         with_play_stats=args.with_play_stats,
+        max_usd=args.max_usd,
         disable_beatapi=args.no_beatapi,
     )
     engine.print_output(res, render_human(res), args.json)

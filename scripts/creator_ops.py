@@ -32,13 +32,16 @@ def run_review(
     *,
     count: int = 20,
     with_play_stats: bool = False,
+    max_usd: float | None = None,
     disable_beatapi: bool = False,
     cli: engine.DouyinCLIClient | None = None,
     api: engine.BeatAPIClient | None = None,
 ) -> dict[str, Any]:
     cli = cli or engine.DouyinCLIClient()
-    tracker = api.tracker if api is not None else engine.CostTracker()
-    api = api or engine.BeatAPIClient(tracker=tracker, disabled=disable_beatapi)
+    tracker = api.tracker if api is not None else engine.CostTracker(max_usd=max_usd)
+    if api is not None and max_usd is not None:
+        tracker.max_usd = engine.resolve_max_usd(max_usd)
+    api = api or engine.BeatAPIClient(tracker=tracker, max_usd=max_usd, disabled=disable_beatapi)
 
     auth = cli.auth_status()
     if not (auth["installed"] and auth["logged_in"]):
@@ -75,10 +78,14 @@ def run_review(
                         if w is not None:
                             v["play_count"] = w
                             v["interact_rate"] = engine.to_float(st.get("interact_rate"))
+                except engine.BudgetLimitError as exc:
+                    notes.append(str(exc))
                 except engine.EngineError as exc:
                     notes.append(f"商业播放量补全失败：{exc}")
         else:
-            notes.append("未配置 BEATAPI_API_KEY：当前仅基于官方 CLI 免费接口统计点赞/评论/收藏，不含商业真实播放量。")
+            notes.append(
+                f"未配置 BeatAPI Key：当前仅基于官方 CLI 免费接口统计点赞/评论/收藏，不含商业真实播放量；{engine.BEATAPI_BIND_HINT}"
+            )
 
     diggs = [v["digg_count"] for v in videos]
     summary = {
@@ -391,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev = sub.add_parser("review", help="复盘自己最近发布的作品数据")
     p_rev.add_argument("--count", type=int, default=20)
     p_rev.add_argument("--with-play-stats", action="store_true", help="通过 BeatAPI 补全真实播放量")
+    p_rev.add_argument("--max-usd", type=float, default=None, help="单次运行 BeatAPI 预算上限（美元，默认 0.20，0=不限）")
     p_rev.add_argument("--no-beatapi", action="store_true")
     p_rev.add_argument("--json", action="store_true")
 
@@ -417,7 +425,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     if args.subcommand == "review":
-        res = run_review(count=args.count, with_play_stats=args.with_play_stats, disable_beatapi=args.no_beatapi)
+        res = run_review(
+            count=args.count,
+            with_play_stats=args.with_play_stats,
+            max_usd=args.max_usd,
+            disable_beatapi=args.no_beatapi,
+        )
     elif args.subcommand == "preflight-publish":
         res = run_preflight_publish(
             video_file=args.file,
