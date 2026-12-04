@@ -11,10 +11,12 @@
 1. **取数命令**：
    ```sh
    python3 scripts/breakdown.py --input "<抖音分享链接或口令>" --comments
-   # 仅看播放量/互动指标、不下载原片：
-   python3 scripts/breakdown.py --item-id <作品ID> --no-download
-   # 遇到 20% 缺文稿视频，强制下载并离线转写：
+   # 默认极速拆解（不下载原片，省去 $0.015，仅花约 $0.009 拿详情与真实播放量）：
+   python3 scripts/breakdown.py --item-id <作品ID>
+   # 显式下载无水印原片并本地 Whisper 离线转写：
    python3 scripts/breakdown.py --item-id <作品ID> --download --transcribe
+   # 仅在官方 CLI 返回 28001007 缺文稿时自动下载原片兜底：
+   python3 scripts/breakdown.py --item-id <作品ID> --auto-fallback-download --transcribe
    ```
 2. **Agent 拆解输出模板**：
    - **流量定性**：结合真实播放量、赞播比、藏赞比（干货留存信号）、转赞比（情绪/社交货币信号）判断它靠什么推流。

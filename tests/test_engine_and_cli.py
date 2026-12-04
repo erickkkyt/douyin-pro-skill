@@ -201,12 +201,170 @@ class TestDualEngineWorkflows(unittest.TestCase):
             with patch.object(engine, "download_file", return_value=fake_mp4), patch.object(
                 engine, "probe_video", return_value={"exists": True, "size_mb": 12.5, "valid_video": True, "width": 1080, "height": 1920, "duration_sec": 45.0}
             ):
-                res = breakdown.run_breakdown(item_id="7481234567890123456", output_dir=tmp, cli=cli, api=api)
+                res = breakdown.run_breakdown(
+                    item_id="7481234567890123456",
+                    output_dir=tmp,
+                    auto_fallback_download=True,
+                    cli=cli,
+                    api=api,
+                )
 
         self.assertTrue(res["transcript"]["missing_from_cli"])
         self.assertEqual(res["metrics"]["watch_cnt"], 500000)
         self.assertTrue(res["media_download"]["downloaded"])
         self.assertEqual(res["cost"]["total_price_usd"], "0.021")
+
+    def test_breakdown_no_cli_default_skips_download_and_explicit_flag_triggers(self) -> None:
+        cli = FakeCLI(installed=True, logged_in=False)
+        responses = {
+            "douyin.app.v3.fetch_one_video": {
+                "status": "succeeded",
+                "usage": {"price_usd": "0.003"},
+                "data": {"aweme_detail": {"aweme_id": "7481234567890123456", "desc": "测试视频"}},
+            },
+            "douyin.xingtu_v2.get_item_play_count": {
+                "status": "succeeded",
+                "usage": {"price_usd": "0.006"},
+                "data": {"item": {"stats": {"watch_cnt": "100000", "like_cnt": "5000", "interact_rate": "0.06"}}},
+            },
+            "douyin.app.v3.fetch_video_high_quality_play_url": {
+                "status": "succeeded",
+                "usage": {"price_usd": "0.015"},
+                "data": {"original_video_url": "https://example.com/no_wm.mp4", "file_size_in_mb": 8.0},
+            },
+        }
+        # 1) Default run without --download / --transcribe MUST NOT call high quality play url
+        api_default = FakeBeatAPI(configured=True, responses=responses)
+        res_default = breakdown.run_breakdown(item_id="7481234567890123456", cli=cli, api=api_default)
+        actions_default = [a for a, _ in api_default.called_actions]
+        self.assertNotIn("douyin.app.v3.fetch_video_high_quality_play_url", actions_default)
+        self.assertFalse(res_default["media_download"]["downloaded"])
+        self.assertEqual(res_default["cost"]["total_price_usd"], "0.009")
+        self.assertTrue(any("省去 $0.015" in n for n in res_default["notes"]))
+
+        # 2) Explicit --download triggers fetch_video_high_quality_play_url
+        api_dl = FakeBeatAPI(configured=True, responses=responses)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_mp4 = Path(tmp) / "douyin_7481234567890123456.mp4"
+            fake_mp4.write_bytes(b"fake")
+            with patch.object(engine, "download_file", return_value=fake_mp4), patch.object(
+                engine, "probe_video", return_value={"exists": True, "size_mb": 8.0, "valid_video": True}
+            ):
+                res_dl = breakdown.run_breakdown(
+                    item_id="7481234567890123456", force_download=True, output_dir=tmp, cli=cli, api=api_dl
+                )
+        self.assertIn("douyin.app.v3.fetch_video_high_quality_play_url", [a for a, _ in api_dl.called_actions])
+        self.assertTrue(res_dl["media_download"]["downloaded"])
+        self.assertEqual(res_dl["cost"]["total_price_usd"], "0.024")
+
+        # 3) Explicit --transcribe also triggers download + local transcription
+        api_tr = FakeBeatAPI(configured=True, responses=responses)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_mp4 = Path(tmp) / "douyin_7481234567890123456.mp4"
+            fake_mp4.write_bytes(b"fake")
+            with patch.object(engine, "download_file", return_value=fake_mp4), patch.object(
+                engine, "probe_video", return_value={"exists": True, "size_mb": 8.0, "valid_video": True}
+            ), patch.object(
+                engine, "transcribe_video_local", return_value={"ok": True, "text": "本地转写成功", "txt_path": "a.txt", "srt_path": "a.srt"}
+            ):
+                res_tr = breakdown.run_breakdown(
+                    item_id="7481234567890123456", do_transcribe=True, output_dir=tmp, cli=cli, api=api_tr
+                )
+        self.assertIn("douyin.app.v3.fetch_video_high_quality_play_url", [a for a, _ in api_tr.called_actions])
+        self.assertEqual(res_tr["transcript"]["text"], "本地转写成功")
+
+    def test_radar_keyword_fallback_uses_video_search_v1(self) -> None:
+        cli = FakeCLI(installed=True, logged_in=False)
+        api = FakeBeatAPI(
+            configured=True,
+            responses={
+                "douyin.search.fetch_video_search_v1": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {
+                        "business_data": [
+                            {
+                                "data": {
+                                    "aweme_info": {
+                                        "aweme_id": "7700000000000000001",
+                                        "desc": "AI编程真实案例拆解",
+                                        "author": {"nickname": "程序员老王"},
+                                        "statistics": {"digg_count": 3200, "comment_count": 120, "collect_count": 880, "share_count": 210},
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                }
+            },
+        )
+        res = radar.run_radar(mode="keyword", keyword="AI编程", limit=5, cli=cli, api=api)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual([a for a, _ in api.called_actions], ["douyin.search.fetch_video_search_v1"])
+        items = res["sections"]["keyword"]["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["aweme_id"], "7700000000000000001")
+        self.assertEqual(items[0]["author_nickname"], "程序员老王")
+
+    def test_competitor_falls_back_to_user_search_when_hot_list_empty(self) -> None:
+        cli = FakeCLI(installed=True, logged_in=False)
+        api = FakeBeatAPI(
+            configured=True,
+            responses={
+                "douyin.billboard.fetch_hot_account_search_list": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"data": {"user_list": []}},
+                },
+                "douyin.search.fetch_user_search": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {
+                        "user_list": [
+                            {
+                                "user_info": {
+                                    "nickname": "花叔",
+                                    "sec_uid": "MS4wLjABAAAA_huashu_mock_sec_uid",
+                                    "follower_count": 85000,
+                                    "total_favorited": 520000,
+                                    "aweme_count": 64,
+                                }
+                            }
+                        ]
+                    },
+                },
+                "douyin.app.v3.fetch_user_post_videos": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {
+                        "has_more": False,
+                        "max_cursor": 0,
+                        "aweme_list": [
+                            {
+                                "aweme_id": "7700000000000000009",
+                                "desc": "用 AI 做产品实战",
+                                "author": {"nickname": "花叔"},
+                                "statistics": {"digg_count": 6500, "comment_count": 210, "collect_count": 1800, "share_count": 400},
+                            }
+                        ],
+                    },
+                },
+            },
+        )
+        res = competitor.run_competitor(query="花叔", count=5, cli=cli, api=api)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(
+            [a for a, _ in api.called_actions],
+            [
+                "douyin.billboard.fetch_hot_account_search_list",
+                "douyin.search.fetch_user_search",
+                "douyin.app.v3.fetch_user_post_videos",
+            ],
+        )
+        self.assertEqual(res["account"]["sec_uid"], "MS4wLjABAAAA_huashu_mock_sec_uid")
+        self.assertEqual(res["account"]["match_source"], "全量用户搜索兜底")
+        self.assertEqual(res["analytics"]["sample_size"], 1)
+        self.assertTrue(any("全量用户搜索兜底" in n for n in res["notes"]))
 
     def test_competitor_and_radar_without_key_do_not_crash(self) -> None:
         cli = FakeCLI(installed=True, logged_in=False)

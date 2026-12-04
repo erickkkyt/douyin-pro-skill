@@ -15,9 +15,9 @@ description: 双引擎抖音操盘手工具箱（官方免费 douyin-open-cli 1.
 
 | 用户自然口语 | 自动路由脚本 | 执行重点 |
 | --- | --- | --- |
-| “帮我拆一下这条抖音为什么爆 / 提一下文案” | `breakdown.py` | 优先免费 CLI 拿文稿，自动补真实播放量与互动率；遇 `28001007` 缺文稿自动切无水印原片 + 可选本地 Whisper |
-| “帮我扒一下 XX 对标账号 / 看看他粉丝最近在搜啥” | `competitor.py` | 免扫码拉完整主页算点赞中位数/爆款率 + 粉丝近 3 天热搜词 + 粉丝画像 + 相似对标 |
-| “最近抖音什么好起号 / 低粉爆款榜看一眼 / 搜下 XX 热点” | `radar.py` | 低粉爆款榜（带爆粉比）/ 高完播 / 高涨粉 / 实时热点指数 / V3 关键词文稿聚类 |
+| “帮我拆一下这条抖音为什么爆 / 提一下文案” | `breakdown.py` | 优先免费 CLI 拿文稿，自动补真实播放量与互动率（默认不下原片省 `$0.015`）；需要无水印原片/离线转写时加 `--download --transcribe` 或 `--auto-fallback-download` |
+| “帮我扒一下 XX 对标账号 / 看看他粉丝最近在搜啥” | `competitor.py` | 免扫码拉完整主页算点赞中位数/爆款率（中小号自动兜底全量用户搜索）+ 粉丝近 3 天热搜词 + 粉丝画像 + 相似对标 |
+| “最近抖音什么好起号 / 低粉爆款榜看一眼 / 搜下 XX 热点” | `radar.py` | 低粉爆款榜（带爆粉比）/ 高完播 / 高涨粉 / 实时热点指数 / V3 关键词或全站视频搜索 |
 | “帮我把这条抖音无水印原片下下来” | `download.py` | 高清无水印原片直下 + 自动 `ffprobe` 校验分辨率/时长/码率 + `.meta.json` |
 | “复盘我最近作品 / 帮我发条视频 / 帮我回这条评论” | `creator_ops.py` | 个人复盘 / 120s 上传超时预检与 `publish.json` / 单条评论防重草稿（严禁自动发送） |
 | “帮我开抖音 AI 分身 / 搞个能发商品卡的自建分身” | `avatar_guide.py` | 只读体检当前状态 + 官方托管或 1.0.6 `high-code-avatar` 自建卡片分身分步向导 |
@@ -65,19 +65,21 @@ $env:BEATAPI_API_KEY="your_beatapi_key_here"
 ## 6 大高频命令速查
 
 ```sh
-# 1. 单条爆款深度拆解（不下载原片 / 强制下载并本地转写）
+# 1. 单条爆款深度拆解（默认不下原片仅约 $0.009；需要原片/离线转写显式加 --download --transcribe）
 python3 "$SKILL_DIR/scripts/breakdown.py" --input "<抖音分享链接或口令>" --comments
-python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <作品ID> --no-download
+python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <作品ID>
 python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <作品ID> --download --transcribe
+python3 "$SKILL_DIR/scripts/breakdown.py" --item-id <作品ID> --auto-fallback-download --transcribe
 
-# 2. 对标账号商业级深拆（全量作品 + 粉丝热搜词 + 画像 + 相似账号）
+# 2. 对标账号商业级深拆（热榜 + 中小号全量用户搜索兜底 + 粉丝热搜词/画像/相似账号）
 python3 "$SKILL_DIR/scripts/competitor.py" --query "影视飓风" --count 20 --with-fans
+python3 "$SKILL_DIR/scripts/competitor.py" --query "花叔" --count 10
 python3 "$SKILL_DIR/scripts/competitor.py" --query "影视飓风" --count 20 --with-fans --portrait-options 2,3,6
 
-# 3. 起号与热点雷达（低粉爆款榜 / 高完播 / 高涨粉 / 实时指数 / 关键词）
+# 3. 起号与热点雷达（低粉爆款榜 / 高完播 / 高涨粉 / 实时指数 / 全站关键词搜索）
 python3 "$SKILL_DIR/scripts/radar.py" --mode low-fan --limit 10 --date-window 24
 python3 "$SKILL_DIR/scripts/radar.py" --mode hot-topic --limit 15
-python3 "$SKILL_DIR/scripts/radar.py" --mode keyword --keyword "AI工具" --limit 10
+python3 "$SKILL_DIR/scripts/radar.py" --mode keyword --keyword "AI编程" --limit 10
 
 # 4. 高清无水印原片与元数据下载
 python3 "$SKILL_DIR/scripts/download.py" --input "<抖音分享链接或ID>" --output-dir ./output/downloads

@@ -13,7 +13,7 @@
 
 | 运营高频痛点 | 仅用官方 `douyin-open-cli 1.0.6` | 用 `douyin-pro-skill` 双引擎 | 实测成本 |
 | --- | --- | --- | --- |
-| **约 20% 爆款没有文稿**（报错 `28001007`） | 直接拿不到正文，拆解中断 | 优先免费 CLI；遇到 `28001007` 自动下载高清无水印原片 + 本地 Whisper/ffmpeg 兜底 | 免费 / 兜底 `$0.015` |
+| **约 20% 爆款没有文稿**（报错 `28001007`） | 直接拿不到正文，拆解中断 | 优先免费 CLI；默认极速出指标不乱下原片（省 `$0.015`），加 `--download --transcribe` 或 `--auto-fallback-download` 按需无水印原片 + 本地 Whisper 兜底 | 默认 `$0.009` / 兜底另计 `$0.015` |
 | **看不到真实播放量与互动率** | 公开作品不返回 `watch_cnt` 与 `interact_rate`，只能盲猜点赞 | 自动补齐星图真实播放量、互动率、赞播比、藏赞比、转赞比 | `$0.006` / 条 |
 | **拆对标看不到全量作品与粉丝在搜什么** | `video list` 只能查自己；看不到对标完整主页、粉丝热搜词和画像 | **免扫码**拉任意对标完整主页作品算中位数/爆款率 + **粉丝近 3 天热搜词** + 8 维粉丝画像 + 相似对标 | `$0.018` / 账号（6 项全套） |
 | **起号找不到小号爆款模板** | 只能关键词搜索，没有商业榜单 | 一键拉 **低粉爆款榜**（自动算爆粉比）、高完播率榜、高涨粉率榜、抖音实时热点指数 | `$0.003` / 榜 |
@@ -82,27 +82,28 @@ python3 ~/.agents/skills/douyin-pro-skill/scripts/doctor.py
 ## 6 大核心工作流演示
 
 ### 1. 单条爆款深度拆解（`breakdown.py`）
-优先走免费 CLI 拉文稿与评论；若 CLI 未登录、或遇到 20% 缺文稿（`28001007`），自动补真实播放量/互动率，并支持无水印原片下载 + 本地 Whisper 转写：
+优先走免费 CLI 拉文稿与评论；默认运行**绝不自动下载原片**（省去 `$0.015`，仅花 `$0.009` 极速补齐真实播放量与互动率）。需要无水印原片和离线转写时，显式加 `--download --transcribe`（或加 `--auto-fallback-download` 仅在 CLI 返回 `28001007` 缺文稿时自动兜底）：
 ```sh
 python3 scripts/breakdown.py --input "复制的抖音分享口令或链接" --comments
-python3 scripts/breakdown.py --item-id 7713181938139470009 --no-download
+python3 scripts/breakdown.py --item-id 7713181938139470009
 python3 scripts/breakdown.py --item-id 7713181938139470009 --download --transcribe
 ```
 
 ### 2. 对标账号商业级深拆（`competitor.py`）
-免扫码拉任意对标完整主页作品，自动算出**点赞中位数、爆款率、藏赞比/转赞比、高频话题、Top 5 爆款**，加上 `--with-fans` 直接拿**粉丝近 3 天热搜词（选题金矿）、粉丝画像、兴趣话题与相似对标**：
+免扫码拉任意对标完整主页作品（优先热榜账号库，中小/垂类号自动兜底全量用户搜索 `douyin.search.fetch_user_search`），自动算出**点赞中位数、爆款率、藏赞比/转赞比、高频话题、Top 5 爆款**，加上 `--with-fans` 直接拿**粉丝近 3 天热搜词（选题金矿）、粉丝画像、兴趣话题与相似对标**：
 ```sh
 python3 scripts/competitor.py --query "影视飓风" --count 10 --with-fans
+python3 scripts/competitor.py --query "花叔" --count 5
 python3 scripts/competitor.py --query "影视飓风" --count 20 --with-fans --portrait-options 2,3,6
 ```
 
 ### 3. 真热点与起号雷达（`radar.py`）
-每天早会 3 秒扫出「粉丝少但播放爆」的小号起号模板与实时热点指数，也支持免费 V3 关键词文稿聚类：
+每天早会 3 秒扫出「粉丝少但播放爆」的小号起号模板与实时热点指数；`--mode keyword` 支持免费 V3 关键词文稿聚类，未登录 CLI 时自动通过全站视频搜索（`fetch_video_search_v1/v2`）高命中拉回垂直行业视频：
 ```sh
 python3 scripts/radar.py --mode low-fan --limit 10 --date-window 24
 python3 scripts/radar.py --mode high-play --limit 10
 python3 scripts/radar.py --mode hot-topic --limit 15
-python3 scripts/radar.py --mode keyword --keyword "AI工具" --limit 10
+python3 scripts/radar.py --mode keyword --keyword "AI编程" --limit 10
 ```
 
 ### 4. 高清无水印原片与元数据下载（`download.py`）

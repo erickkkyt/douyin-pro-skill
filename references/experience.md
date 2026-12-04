@@ -8,7 +8,7 @@
 
 1. **约 20% 作品无可用文稿（`28001007` / `item_id not available`）**
    - 原因：部分纯画面/背景音乐/特定审核状态作品在官方 `video text` 接口未生成 `high_quality_text`。
-   - 兜底：`scripts/breakdown.py` 检测到 `28001007` 或空文稿且配置了 `BEATAPI_API_KEY` 时，自动调用 `douyin.app.v3.fetch_video_high_quality_play_url` 下载高清无水印原片，并支持 `--transcribe` 调用本地 `ffmpeg` + `whisper-cli` 离线出稿。
+   - 兜底：为避免无 CLI 登录态时隐性扣费 `$0.015` 和占用磁盘，`scripts/breakdown.py` 默认不自动下载原片；用户显式传 `--download --transcribe` 或 `--auto-fallback-download`（且确实触发 CLI `28001007`）时，才调用 `douyin.app.v3.fetch_video_high_quality_play_url` 下载高清无水印原片并可选本地 Whisper 离线出稿。
 2. **大视频上传易触碰 ~120 秒超时**
    - 现象：官方 `video upload` 采用单次 multipart 上传，上行带宽偏低或文件体积偏大（例如 >120MB 且上行 8–10 Mbps）时可能超时并触发 `WRITE_OUTCOME_UNKNOWN`。
    - 兜底：`scripts/creator_ops.py preflight-publish` 按 `size_mb * 8 / upload_mbps` 预估上传时间，超过 90s 预警、超过 120s 直接输出 `ffmpeg` 压缩建议，且严禁在超时后自动重发写请求。

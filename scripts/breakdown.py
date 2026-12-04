@@ -50,6 +50,7 @@ def run_breakdown(
     item_id: str | None = None,
     no_download: bool = False,
     force_download: bool = False,
+    auto_fallback_download: bool = False,
     do_transcribe: bool = False,
     with_comments: bool = False,
     output_dir: str | None = None,
@@ -162,7 +163,11 @@ def run_breakdown(
             except engine.EngineError as exc:
                 notes.append(f"评论拉取失败：{exc}")
 
-        need_fallback_download = force_download or (not transcript["text"] and not no_download)
+        need_fallback_download = (not no_download) and (
+            force_download
+            or do_transcribe
+            or (auto_fallback_download and bool(transcript["missing_from_cli"]))
+        )
         if need_fallback_download:
             try:
                 dl_params = {"aweme_id": resolved_id} if resolved_id else {"share_url": share_url}
@@ -188,6 +193,8 @@ def run_breakdown(
                             notes.append(f"本地转写未完成：{tr.get('reason')}")
             except engine.EngineError as exc:
                 notes.append(f"无水印原片下载兜底失败：{exc}")
+        elif not transcript["text"]:
+            notes.append("当前未下载原片（省去 $0.015）；如需下载无水印原片并本地转写文案，请加 `--download --transcribe`。")
     elif not api.configured:
         notes.append(
             "未配置 BEATAPI_API_KEY（免费降级模式）：已跳过真实播放量、真实互动率及无水印原片兜底；配置后可自动解锁。"
@@ -282,8 +289,10 @@ def render_human(res: dict[str, Any]) -> str:
         preview = t["text"][:1200] + ("..." if len(t["text"]) > 1200 else "")
         lines.append(f"- 来源：{t['source']}")
         lines.append(f"\n{preview}")
+    elif not res["media_download"].get("downloaded"):
+        lines.append("- 当前未下载原片（省去 $0.015）；如需下载无水印原片并本地转写文案，请加 `--download --transcribe`。")
     else:
-        lines.append("- 当前未获取到文稿（如跳过下载，可去掉 `--no-download` 并加 `--transcribe` 触发无水印原片 + 本地 Whisper 兜底）。")
+        lines.append("- 已下载原片但未启用本地转写；可加 `--transcribe` 调用本地 Whisper 出稿。")
 
     if res["media_download"].get("downloaded"):
         probe = res["media_download"].get("probe") or {}
@@ -314,9 +323,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="抖音单条爆款双引擎深度拆解")
     parser.add_argument("--input", help="抖音分享口令、短链或作品链接")
     parser.add_argument("--item-id", help="抖音作品数字 ID (aweme_id / item_id)")
-    parser.add_argument("--no-download", action="store_true", help="缺文稿时不自动下载高清无水印视频")
-    parser.add_argument("--download", action="store_true", help="强制下载高清无水印原片（即使已有文稿）")
-    parser.add_argument("--transcribe", action="store_true", help="下载后调用本地 ffmpeg + whisper-cli 自动转写")
+    parser.add_argument("--no-download", action="store_true", help="显式禁止下载视频（默认已不自动下载）")
+    parser.add_argument("--download", action="store_true", help="显式下载高清无水印原片（约 $0.015）")
+    parser.add_argument(
+        "--auto-fallback-download",
+        action="store_true",
+        help="仅在官方 CLI 返回 28001007 缺文稿时自动下载无水印原片兜底（约 $0.015）",
+    )
+    parser.add_argument("--transcribe", action="store_true", help="下载无水印原片后调用本地 ffmpeg + whisper-cli 自动转写")
     parser.add_argument("--comments", action="store_true", help="同步拉取高赞评论用于受众痛点分析")
     parser.add_argument("--output-dir", help="视频与转写文稿保存目录")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -334,6 +348,7 @@ def main() -> int:
         item_id=args.item_id,
         no_download=args.no_download,
         force_download=args.download,
+        auto_fallback_download=args.auto_fallback_download,
         do_transcribe=args.transcribe,
         with_comments=args.comments,
         output_dir=args.output_dir,

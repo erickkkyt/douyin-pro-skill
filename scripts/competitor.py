@@ -26,9 +26,70 @@ PORTRAIT_OPTIONS: dict[int, str] = {
 }
 
 
-def _pick_best_account(users: list[dict[str, Any]], query: str) -> dict[str, Any]:
+def _normalize_user_candidate(raw: dict[str, Any], source: str) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    u = raw.get("user_info") if isinstance(raw.get("user_info"), dict) else raw
+    if not isinstance(u, dict):
+        return None
+    sec = str(u.get("sec_uid") or u.get("sec_user_id") or u.get("user_id") or "").strip()
+    if not sec:
+        return None
+    return {
+        "nick_name": str(u.get("nick_name") or u.get("nickname") or "").strip(),
+        "sec_uid": sec,
+        "unique_id": str(u.get("unique_id") or u.get("short_id") or "").strip(),
+        "fans_cnt": engine.to_int(u.get("fans_cnt") if u.get("fans_cnt") is not None else u.get("follower_count")),
+        "like_cnt": engine.to_int(u.get("like_cnt") if u.get("like_cnt") is not None else u.get("total_favorited")),
+        "publish_cnt": engine.to_int(u.get("publish_cnt") if u.get("publish_cnt") is not None else u.get("aweme_count")),
+        "match_source": source,
+    }
+
+
+def _extract_user_search_candidates(resp: dict[str, Any], source: str) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _walk(node: Any, depth: int = 0) -> None:
+        if depth > 6 or len(candidates) >= 30:
+            return
+        if isinstance(node, dict):
+            if isinstance(node.get("user_info"), dict):
+                cand = _normalize_user_candidate(node, source)
+                if cand and cand["sec_uid"] not in seen:
+                    seen.add(cand["sec_uid"])
+                    candidates.append(cand)
+                    return
+            if any(k in node for k in ("sec_uid", "sec_user_id", "user_id")) and any(
+                k in node for k in ("nick_name", "nickname")
+            ):
+                cand = _normalize_user_candidate(node, source)
+                if cand and cand["sec_uid"] not in seen:
+                    seen.add(cand["sec_uid"])
+                    candidates.append(cand)
+                    return
+            for key in ("data", "user_list", "users", "objs", "business_data", "list"):
+                if key in node:
+                    _walk(node[key], depth + 1)
+        elif isinstance(node, list):
+            for child in node:
+                _walk(child, depth + 1)
+
+    _walk(resp.get("data"))
+    return candidates
+
+
+def _is_exact_account_match(user: dict[str, Any], query: str) -> bool:
     q = query.strip().lower()
-    exact = [u for u in users if str(u.get("nick_name") or "").strip().lower() == q]
+    if not q:
+        return False
+    nick = str(user.get("nick_name") or "").strip().lower()
+    uid = str(user.get("unique_id") or "").strip().lower()
+    return nick == q or (bool(uid) and uid == q)
+
+
+def _pick_best_account(users: list[dict[str, Any]], query: str) -> dict[str, Any]:
+    exact = [u for u in users if _is_exact_account_match(u, query)]
     if exact:
         return max(exact, key=lambda u: int(u.get("fans_cnt") or 0))
     return max(users, key=lambda u: int(u.get("fans_cnt") or 0))
@@ -164,25 +225,66 @@ def run_competitor(
                 notes.append(f"主页链接解析 sec_uid 失败：{exc}")
 
         if not resolved_sec_uid and query:
+            hot_candidates: list[dict[str, Any]] = []
             try:
                 search_resp = api.call("douyin.billboard.fetch_hot_account_search_list", {"keyword": query})
-                users = _extract_list_field(search_resp, "user_list", "users", "objs")
-                if users:
-                    best = _pick_best_account(users, query)
-                    # Note: In hot_account_search_list, `user_id` is actually `sec_uid`!
-                    resolved_sec_uid = str(best.get("user_id") or best.get("sec_uid") or "").strip() or None
-                    account = {
-                        "nick_name": best.get("nick_name"),
-                        "sec_uid": resolved_sec_uid,
-                        "fans_cnt": best.get("fans_cnt"),
-                        "like_cnt": best.get("like_cnt"),
-                        "publish_cnt": best.get("publish_cnt"),
-                        "matched_candidates": len(users),
-                    }
-                else:
-                    notes.append(f"热榜账号搜索未找到「{query}」，建议直接传对标主页链接或 `--sec-uid`。")
+                raw_hot = _extract_list_field(search_resp, "user_list", "users", "objs")
+                hot_candidates = [
+                    c for item in raw_hot if (c := _normalize_user_candidate(item, "热榜账号库")) is not None
+                ]
             except engine.EngineError as exc:
-                notes.append(f"账号搜索失败：{exc}")
+                notes.append(f"热榜账号搜索失败，将尝试全量用户搜索兜底：{exc}")
+
+            has_exact_hot = any(_is_exact_account_match(u, query) for u in hot_candidates)
+            all_candidates = list(hot_candidates)
+
+            if not hot_candidates or (not has_exact_hot and len(hot_candidates) < 3):
+                fallback_candidates: list[dict[str, Any]] = []
+                for action_name, params, label in (
+                    (
+                        "douyin.search.fetch_user_search",
+                        {"keyword": query, "cursor": 0, "douyin_user_fans": "", "douyin_user_type": "", "search_id": ""},
+                        "全量用户搜索兜底",
+                    ),
+                    (
+                        "douyin.search.fetch_user_search_v2",
+                        {"keyword": query, "cursor": 0},
+                        "全量用户搜索 V2 兜底",
+                    ),
+                ):
+                    try:
+                        u_resp = api.call(action_name, params)
+                        parsed_users = _extract_user_search_candidates(u_resp, label)
+                        if parsed_users:
+                            fallback_candidates = parsed_users
+                            break
+                    except engine.EngineError as exc:
+                        notes.append(f"{label}调用失败：{exc}")
+
+                seen_secs = {u["sec_uid"] for u in all_candidates}
+                for cand in fallback_candidates:
+                    if cand["sec_uid"] not in seen_secs:
+                        seen_secs.add(cand["sec_uid"])
+                        all_candidates.append(cand)
+
+            if all_candidates:
+                best = _pick_best_account(all_candidates, query)
+                resolved_sec_uid = best["sec_uid"]
+                match_source = best.get("match_source") or "热榜账号库"
+                account = {
+                    "nick_name": best.get("nick_name"),
+                    "sec_uid": resolved_sec_uid,
+                    "fans_cnt": best.get("fans_cnt"),
+                    "like_cnt": best.get("like_cnt"),
+                    "publish_cnt": best.get("publish_cnt"),
+                    "matched_candidates": len(all_candidates),
+                    "match_source": match_source,
+                }
+                notes.append(
+                    f"账号定位命中渠道：{match_source}（匹配「{best.get('nick_name') or query}」，候选 {len(all_candidates)} 个）。"
+                )
+            else:
+                notes.append(f"热榜账号库与全量用户搜索均未找到「{query}」，建议直接传对标主页链接或 `--sec-uid`。")
 
         if resolved_sec_uid:
             account.setdefault("sec_uid", resolved_sec_uid)

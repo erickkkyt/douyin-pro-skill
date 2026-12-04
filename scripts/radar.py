@@ -52,6 +52,43 @@ def _normalize_billboard_items(resp: dict[str, Any], limit: int) -> list[dict[st
     return items
 
 
+def _extract_search_videos(resp: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+    """Extract normalized video items from BeatAPI video search v1/v2 responses."""
+    raw_candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _walk(node: Any, depth: int = 0) -> None:
+        if depth > 6 or len(raw_candidates) >= limit:
+            return
+        if isinstance(node, dict):
+            if isinstance(node.get("aweme_info"), dict):
+                aw = node["aweme_info"]
+                aid = str(aw.get("aweme_id") or aw.get("item_id") or "")
+                if aid and aid not in seen_ids:
+                    seen_ids.add(aid)
+                    raw_candidates.append(aw)
+                    return
+            if ("aweme_id" in node or "item_id" in node) and (
+                "desc" in node or "statistics" in node or "author" in node
+            ):
+                aid = str(node.get("aweme_id") or node.get("item_id") or "")
+                if aid and aid not in seen_ids:
+                    seen_ids.add(aid)
+                    raw_candidates.append(node)
+                    return
+            for key in ("business_data", "data", "aweme_list", "video_list", "items", "list", "objs"):
+                if key in node:
+                    _walk(node[key], depth + 1)
+        elif isinstance(node, list):
+            for child in node:
+                if len(raw_candidates) >= limit:
+                    break
+                _walk(child, depth + 1)
+
+    _walk(resp.get("data"))
+    return [engine.normalize_aweme(item) for item in raw_candidates[:limit]]
+
+
 def _normalize_hot_topics(resp: dict[str, Any], limit: int) -> list[dict[str, Any]]:
     data = resp.get("data")
     rows = data.get("current") if isinstance(data, dict) else []
@@ -170,15 +207,51 @@ def run_radar(
             elif api.configured:
                 if "beatapi" not in engines_used:
                     engines_used.append("beatapi")
-                notes.append("官方 CLI 未登录，已自动改用 BeatAPI 低粉爆款榜关键词筛选。")
-                resp = api.call(
-                    "douyin.billboard.fetch_hot_total_low_fan_list",
-                    {"page": 1, "page_size": max(1, min(limit, 50)), "date_window": date_window, "keyword": keyword},
-                )
-                sections["keyword"] = {
-                    "title": f"低粉爆款榜关键词筛选 · {keyword}",
-                    "items": _normalize_billboard_items(resp, limit),
+                search_params = {
+                    "keyword": keyword,
+                    "cursor": 0,
+                    "sort_type": "0",
+                    "publish_time": "0",
+                    "filter_duration": "0",
+                    "content_type": "1",
+                    "search_id": "",
+                    "backtrace": "",
                 }
+                search_items: list[dict[str, Any]] = []
+                search_source = ""
+                for action_name, label in (
+                    ("douyin.search.fetch_video_search_v1", "BeatAPI 全站视频搜索 V1"),
+                    ("douyin.search.fetch_video_search_v2", "BeatAPI 全站视频搜索 V2"),
+                ):
+                    try:
+                        s_resp = api.call(action_name, search_params)
+                        parsed = _extract_search_videos(s_resp, limit)
+                        if parsed:
+                            search_items = parsed
+                            search_source = label
+                            break
+                    except engine.EngineError as exc:
+                        notes.append(f"{label} 调用失败，尝试备用接口：{exc}")
+
+                if search_items:
+                    notes.append(f"官方 CLI 未登录，已自动通过 {search_source} 拉取全站视频结果。")
+                    sections["keyword"] = {
+                        "title": f"全站视频关键词搜索 · {keyword}",
+                        "items": search_items,
+                    }
+                else:
+                    notes.append("全站视频搜索未返回有效视频，已降级尝试 BeatAPI 低粉爆款榜关键词筛选。")
+                    try:
+                        resp = api.call(
+                            "douyin.billboard.fetch_hot_total_low_fan_list",
+                            {"page": 1, "page_size": max(1, min(limit, 50)), "date_window": date_window, "keyword": keyword},
+                        )
+                        sections["keyword"] = {
+                            "title": f"低粉爆款榜关键词筛选 · {keyword}",
+                            "items": _normalize_billboard_items(resp, limit),
+                        }
+                    except engine.EngineError as exc:
+                        notes.append(f"低粉爆款榜关键词筛选失败：{exc}")
             else:
                 notes.append("免费关键词搜索需先登录 `douyin-open-cli auth login`，或配置 `BEATAPI_API_KEY`。")
 
@@ -215,8 +288,13 @@ def render_human(res: dict[str, Any]) -> str:
                 )
         elif key == "keyword" and sec["items"] and "desc" in sec["items"][0]:
             for idx, item in enumerate(sec["items"], start=1):
+                text_flag = (
+                    f" | 文稿={'有' if item.get('has_high_quality_text') else '无'}"
+                    if "has_high_quality_text" in item
+                    else f" | 评论 {engine.format_count(item.get('comment_count'))} | 收藏 {engine.format_count(item.get('collect_count'))}"
+                )
                 lines.append(
-                    f"{idx}. **{item['desc'][:70] or '（无标题）'}** — 点赞 {engine.format_count(item['digg_count'])} | 作者 {item['author_nickname'] or '-'} | 文稿={'有' if item.get('has_high_quality_text') else '无'} (`{item['aweme_id']}`)"
+                    f"{idx}. **{item['desc'][:70] or '（无标题）'}** — @{item['author_nickname'] or '-'} | 点赞 {engine.format_count(item['digg_count'])}{text_flag} (`{item['aweme_id']}`)"
                 )
         else:
             for idx, item in enumerate(sec["items"], start=1):
