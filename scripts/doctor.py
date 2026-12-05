@@ -37,7 +37,7 @@ def run_doctor(
     cli = cli if cli is not None else engine.DouyinCLIClient()
     cli_status = cli.auth_status()
     ver_tuple = parse_semver(cli_status.get("version"))
-    cli_meets_106 = bool(ver_tuple and ver_tuple >= (1, 0, 6))
+    cli_is_v1_0_12_plus = bool(ver_tuple and ver_tuple >= (1, 0, 12))
 
     api_key, key_source = engine.resolve_beatapi_key(disabled=disable_beatapi, key_file=key_file)
     api_configured = bool(api_key)
@@ -48,13 +48,13 @@ def run_doctor(
 
     if cli_status["installed"] and cli_status["logged_in"] and api_configured:
         mode = "dual_engine_full"
-        mode_label = "双引擎满血模式（官方 CLI 免费基底 + BeatAPI 商业数据增强）"
+        mode_label = "双引擎满血模式（BeatAPI 317 接口全量运营能力 + 官方 CLI 个人只读基底）"
     elif api_configured:
         mode = "beatapi_only"
-        mode_label = "商业数据模式（BeatAPI 已就绪；官方 CLI 尚未扫码登录）"
+        mode_label = "免扫码全量模式（BeatAPI 已就绪；可直接使用全站搜索/拆解/评论/对标/榜单/无水印下载）"
     elif cli_status["installed"] and cli_status["logged_in"]:
         mode = "cli_free_only"
-        mode_label = "零门槛免费模式（官方 CLI 已登录；未配置 BeatAPI Key）"
+        mode_label = "纯官方 CLI 个人只读模式（仅支持查自己作品、自己收藏夹与自己视频文稿；未配置 BeatAPI Key）"
     elif cli_status["installed"]:
         mode = "cli_installed_not_logged_in"
         mode_label = "待就绪（官方 CLI 已安装但未登录，且未配置 BeatAPI Key）"
@@ -68,24 +68,20 @@ def run_doctor(
     whisper_model = engine.find_whisper_model()
 
     recommendations: list[str] = []
-    if not cli_status["installed"]:
-        recommendations.append(
-            "安装官方免费 CLI（v1.0.6+）：参考官方安装指南 https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md"
-        )
-    elif not cli_meets_106:
-        recommendations.append(
-            f"当前 douyin-open-cli 版本为 {cli_status.get('version')}，建议运行 `douyin-open-cli self update` 升级到 1.0.6+ 以支持 V3 搜索与自建卡片分身。"
-        )
-    if cli_status["installed"] and not cli_status["logged_in"]:
-        recommendations.append("如需免费拉文稿/搜 V3/安全投稿/管 AI 分身，请运行 `douyin-open-cli auth login` 扫码登录。")
     if not api_configured:
         recommendations.append(
-            f"如需真实播放量/互动率、免扫码全量对标拆解、粉丝近3天热搜词、低粉爆款榜、无水印原片下载，请{engine.BEATAPI_BIND_HINT}"
+            f"官方 CLI v1.0.12 已下线站内搜索、他人作品详情/文稿与公开评论；如需全站搜视频/搜图文/搜用户、单条爆款拆解（含真实播放量与评论）、免扫码对标深拆、低粉爆款榜及无水印下载，请{engine.BEATAPI_BIND_HINT}"
         )
+    if not cli_status["installed"]:
+        recommendations.append(
+            "可选：如需免费查自己作品列表与导入自己抖音收藏夹，可安装官方 CLI：https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md"
+        )
+    elif not cli_status["logged_in"]:
+        recommendations.append("可选：如需免费查自己作品列表与导出自己抖音收藏夹，请运行 `douyin-open-cli auth login` 扫码登录。")
     if not (ffmpeg_path and ffprobe_path):
-        recommendations.append("建议安装 ffmpeg/ffprobe，用于下载校验、投稿超时预检与本地音频提取。")
+        recommendations.append("建议安装 ffmpeg/ffprobe，用于无水印下载校验、成片发布前质检与本地音频提取。")
     if not (whisper_path and whisper_model):
-        recommendations.append("如需对 20% 缺文稿视频做离线语音转写，可安装 whisper-cli 并配置 WHISPER_MODEL。")
+        recommendations.append("如需提取任意公开爆款的完整口播逐字稿（补齐官方 CLI 锁死“仅限自己视频”的限制），建议安装 whisper-cli 并配置 WHISPER_MODEL。")
 
     max_usd = engine.resolve_max_usd()
     return {
@@ -96,10 +92,11 @@ def run_doctor(
                 "installed": cli_status["installed"],
                 "binary": cli_status["binary"],
                 "version": cli_status["version"],
-                "meets_v1_0_6": cli_meets_106,
+                "is_v1_0_12_plus": cli_is_v1_0_12_plus,
                 "logged_in": cli_status["logged_in"],
                 "credential_status": cli_status["credential_status"],
                 "missing_scopes_count": cli_status.get("missing_scopes_count", 0),
+                "capabilities": ["video list (自己作品)", "user favorites (自己收藏夹)", "video text (仅限自己视频)"],
             },
             "beatapi": {
                 "configured": api_configured,
@@ -189,8 +186,9 @@ def render_human(report: dict[str, Any]) -> str:
         [
             "",
             "## 能力可用性速览",
-            f"- 免费文稿/画面描述/V3 搜索/投稿/评论/AI 分身：{'✅ 可用' if cli['logged_in'] else '⏸ 需先扫码 `douyin-open-cli auth login`'}",
-            f"- 真实播放量 & 互动率 / 免扫码全量对标 / 粉丝热搜词 / 低粉爆款榜 / 无水印直下：{'✅ 可用' if api['configured'] else '🔒 需配置 BeatAPI Key（https://beatapi.io）解锁'}",
+            f"- 免费个人只读（查自己作品 / 导出自己抖音收藏夹 / 查自己视频文稿）：{'✅ 可用' if cli['logged_in'] else '⏸ 可选，需先扫码 `douyin-open-cli auth login`'}",
+            f"- BeatAPI 全量接管（全站搜视频/图文/用户、公开作品详情+真实播放量、高赞评论与楼中楼、免扫码对标深拆+粉丝热搜词/画像、低粉爆款榜、无水印原片下载）：{'✅ 可用' if api['configured'] else '🔒 需绑定 BeatAPI Key（https://beatapi.io）解锁'}",
+            "- 账号写操作（自动投稿 / 本人代回评论 / AI 分身）：⚠️ 官方 CLI v1.0.10–1.0.12 已全面下线，本工具专注只读数据与本地发布前质检，不触碰账号风控写操作。",
         ]
     )
     if report["recommendations"]:

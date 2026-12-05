@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Dual-engine core for douyin-pro-skill.
 
-Combines the official free `douyin-open-cli` (v1.0.6+) with BeatAPI Social Data
-(`POST https://api.beatapi.io/v1/social-data/call`) using Python 3 stdlib only.
+Combines the official free `douyin-open-cli` (v1.0.12+ personal read-only base)
+with BeatAPI Social Data (`POST https://api.beatapi.io/v1/social-data/call`,
+317 commercial Douyin endpoints) using Python 3 stdlib only.
 """
 
 from __future__ import annotations
@@ -48,6 +49,12 @@ ACTION_ESTIMATED_USD: dict[str, Decimal] = {
     "douyin.xingtu_v2.multi_get_item_stats": Decimal("0.010"),
     "douyin.search.fetch_video_search_v1": Decimal("0.030"),
     "douyin.search.fetch_video_search_v2": Decimal("0.030"),
+    "douyin.search.fetch_image_search_v3": Decimal("0.030"),
+    "douyin.search.fetch_user_search": Decimal("0.010"),
+    "douyin.search.fetch_search_suggest": Decimal("0.030"),
+    "douyin.app.v3.fetch_video_comments": Decimal("0.003"),
+    "douyin.app.v3.fetch_video_comment_replies": Decimal("0.003"),
+    "douyin.billboard.fetch_hot_comment_word_list": Decimal("0.003"),
 }
 DEFAULT_ESTIMATED_ACTION_USD = Decimal("0.003")
 
@@ -64,37 +71,15 @@ SEC_UID_PATTERNS = [
     re.compile(r"^\s*(MS4wLjAB[A-Za-z0-9_-]{10,})\s*$"),
 ]
 
-# Read-only CLI subcommands allowed for automated execution.
-# Write commands (video upload/publish, comment create/reply, avatar mutations)
-# are intentionally excluded and guarded against automated execution.
+# Read-only CLI subcommands that still exist in official douyin-open-cli v1.0.12+.
+# Official v1.0.10-1.0.12 removed search, comment, history, avatar, high-code-avatar,
+# video get/upload/publish, and user profile/likes.
 READ_ONLY_CLI_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("auth", "status"),
-    ("user", "profile"),
-    ("user", "likes"),
     ("user", "favorites"),
-    ("user", "mutuals"),
-    ("user", "following"),
-    ("user", "follower-count"),
     ("video", "list"),
-    ("video", "get"),
     ("video", "text"),
     ("video", "parse"),
-    ("search", "all"),
-    ("search", "video"),
-    ("search", "image-text"),
-    ("search", "users"),
-    ("comment", "list"),
-    ("comment", "reply-list"),
-    ("history", "video"),
-    ("history", "live"),
-    ("history", "comment"),
-    ("history", "search"),
-    ("avatar", "biz", "list"),
-    ("avatar", "profile", "get"),
-    ("avatar", "voice", "config"),
-    ("avatar", "voice", "query"),
-    ("high-code-avatar", "get"),
-    ("high-code-avatar", "publish", "status"),
 )
 
 
@@ -934,15 +919,29 @@ def dig_aweme_detail(payload: Any) -> dict[str, Any]:
 
 
 def normalize_aweme(aweme: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a Douyin video dict into a clean, consistent schema."""
+    """Normalize a Douyin video dict into a clean, consistent schema.
+
+    Supports both BeatAPI `aweme_detail` dicts and official `douyin-open-cli v1.0.12`
+    nested `ItemInfo.BaseInfo` + `ShareInfo` dicts (`video list` / `user favorites`).
+    """
     if not isinstance(aweme, dict):
         return {}
+    item_info = aweme.get("ItemInfo") if isinstance(aweme.get("ItemInfo"), dict) else {}
+    base_info = item_info.get("BaseInfo") if isinstance(item_info.get("BaseInfo"), dict) else {}
+    share_info = item_info.get("ShareInfo") if isinstance(item_info.get("ShareInfo"), dict) else {}
+
     author = aweme.get("author") if isinstance(aweme.get("author"), dict) else {}
     stats = aweme.get("statistics") if isinstance(aweme.get("statistics"), dict) else {}
     video = aweme.get("video") if isinstance(aweme.get("video"), dict) else {}
 
-    aweme_id = str(aweme.get("aweme_id") or aweme.get("item_id") or "")
-    create_ts = aweme.get("create_time")
+    aweme_id = str(
+        aweme.get("aweme_id")
+        or aweme.get("item_id")
+        or base_info.get("Id")
+        or base_info.get("GroupId")
+        or ""
+    )
+    create_ts = aweme.get("create_time") or base_info.get("CreateTime")
     create_time_iso = None
     if isinstance(create_ts, (int, float)) and create_ts > 0:
         if create_ts > 10_000_000_000:
@@ -959,16 +958,33 @@ def normalize_aweme(aweme: dict[str, Any]) -> dict[str, Any]:
             if tag and tag not in hashtags:
                 hashtags.append(tag)
 
+    raw_desc = str(
+        aweme.get("desc")
+        or aweme.get("title")
+        or base_info.get("Desc")
+        or base_info.get("ItemTitle")
+        or base_info.get("Caption")
+        or ""
+    ).strip()
+    if not hashtags and "#" in raw_desc:
+        for tag in re.findall(r"#([^\s#]+)", raw_desc):
+            if tag and tag not in hashtags:
+                hashtags.append(tag)
+
     digg = int(stats.get("digg_count") or aweme.get("digg_count") or 0)
     comment = int(stats.get("comment_count") or aweme.get("comment_count") or 0)
     collect = int(stats.get("collect_count") or aweme.get("collect_count") or 0)
     share = int(stats.get("share_count") or aweme.get("share_count") or 0)
     play = int(stats.get("play_count") or aweme.get("play_count") or 0)
 
+    canonical_url = f"https://www.douyin.com/video/{aweme_id}" if aweme_id else None
+    share_url = str(share_info.get("Url") or "").strip() or None
+
     return {
         "aweme_id": aweme_id,
-        "url": f"https://www.douyin.com/video/{aweme_id}" if aweme_id else None,
-        "desc": str(aweme.get("desc") or aweme.get("title") or "").strip(),
+        "url": canonical_url or share_url,
+        "share_url": share_url,
+        "desc": raw_desc,
         "author_nickname": str(author.get("nickname") or aweme.get("nick_name") or "").strip(),
         "author_sec_uid": str(author.get("sec_uid") or "").strip() or None,
         "author_follower_count": author.get("follower_count"),
@@ -981,6 +997,62 @@ def normalize_aweme(aweme: dict[str, Any]) -> dict[str, Any]:
         "share_count": share,
         "play_count": play,
     }
+
+
+def extract_cli_video_items(resp: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Extract normalized video items and all ItemIds from CLI v1.0.12 `video list` / `user favorites`."""
+    outer = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+    inner = outer.get("data") if isinstance(outer.get("data"), dict) else outer
+
+    raw_items: list[Any] = []
+    for key in ("AwemeList", "Items", "List", "list", "VideoList", "aweme_list"):
+        candidate = inner.get(key)
+        if isinstance(candidate, list) and candidate:
+            raw_items = candidate
+            break
+
+    videos: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        norm = normalize_aweme(item)
+        if norm.get("aweme_id"):
+            seen_ids.add(norm["aweme_id"])
+        videos.append(norm)
+
+    item_ids: list[str] = []
+    raw_ids = inner.get("ItemIds")
+    if isinstance(raw_ids, list):
+        for rid in raw_ids:
+            sid = str(rid).strip()
+            if sid and sid not in item_ids:
+                item_ids.append(sid)
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    videos.append(
+                        {
+                            "aweme_id": sid,
+                            "url": f"https://www.douyin.com/video/{sid}",
+                            "share_url": None,
+                            "desc": "",
+                            "author_nickname": "",
+                            "author_sec_uid": None,
+                            "author_follower_count": None,
+                            "create_time": None,
+                            "duration_sec": 0,
+                            "hashtags": [],
+                            "digg_count": 0,
+                            "comment_count": 0,
+                            "collect_count": 0,
+                            "share_count": 0,
+                            "play_count": 0,
+                        }
+                    )
+    for v in videos:
+        if v.get("aweme_id") and v["aweme_id"] not in item_ids:
+            item_ids.append(v["aweme_id"])
+    return videos, item_ids
 
 
 def to_int(value: Any) -> int | None:

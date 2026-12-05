@@ -439,23 +439,9 @@ def run_competitor(
                         notes.append(f"粉丝相似关注账号拉取失败：{exc}")
 
     elif not api.configured:
-        # Free fallback via official CLI V3 search
-        cli_auth = cli.auth_status()
-        if cli_auth["installed"] and cli_auth["logged_in"] and query:
-            engines_used.append("douyin-open-cli")
-            u_resp = cli.run_readonly(["search", "users", "--keyword", query, "--count", "5"])
-            v_resp = cli.run_readonly(["search", "video", "--keyword", query, "--count", str(min(count, 10))])
-            raw_vids = (v_resp.get("data") or {}).get("video_list") or []
-            if isinstance(raw_vids, list):
-                videos = [engine.normalize_aweme(item) for item in raw_vids if isinstance(item, dict)]
-            account = {"nick_name": query, "cli_user_search_ok": bool(u_resp.get("ok"))}
-            notes.append(
-                f"当前为免费 CLI 降级模式：仅通过 V3 搜索返回公开关键词样本；如需免扫码拉完整主页作品、粉丝近 3 天热搜词与粉丝画像，请{engine.BEATAPI_BIND_HINT}"
-            )
-        else:
-            notes.append(
-                f"未配置 BeatAPI Key 且官方 CLI 未登录：推荐{engine.BEATAPI_BIND_HINT}（免扫码全量深拆），或先运行 `douyin-open-cli auth login` 使用免费搜索样本模式。"
-            )
+        notes.append(
+            f"未配置 BeatAPI Key：抖音官方 CLI v1.0.12 已全面下线站内搜用户/搜视频与跨账号查看能力；免扫码深拆任意对标主页、点赞中位数、粉丝近 3 天热搜词与 8 维画像请{engine.BEATAPI_BIND_HINT}"
+        )
 
     analytics = _compute_video_metrics(videos)
     status = "ok" if (account.get("sec_uid") or videos) else "degraded"

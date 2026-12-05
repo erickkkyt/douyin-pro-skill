@@ -13,35 +13,57 @@ import engine  # noqa: E402
 
 
 MISSING_TEXT_CODES = {"28001007", "item_id not available"}
+OWN_VIDEO_ONLY_MARKERS = ("只能查自己的视频",)
 
 
-def _extract_cli_text(resp: dict[str, Any]) -> tuple[str | None, bool, str | None]:
-    """Return `(text, is_missing_28001007, reason)` from CLI `video text` output."""
+def _extract_cli_text(resp: dict[str, Any]) -> tuple[str | None, bool, bool, str | None]:
+    """Return `(text, is_missing_or_restricted, own_video_only, reason)` from CLI `video text`."""
     raw_str = str(resp)
+    if any(marker in raw_str for marker in OWN_VIDEO_ONLY_MARKERS):
+        return (
+            None,
+            True,
+            True,
+            "官方 CLI v1.0.12 限制 `video text` 仅支持查询自己的视频（28001007）；拆解他人公开爆款逐字稿请加 `--download --transcribe` 或 `--auto-fallback-download --transcribe` 走 BeatAPI 无水印原片 + 本地 Whisper。",
+        )
     if any(code in raw_str for code in MISSING_TEXT_CODES):
-        return None, True, "官方 CLI 无可用文稿（28001007 / item_id not available）"
+        return None, True, False, "官方 CLI 无可用文稿（28001007 / item_id not available）"
     data = resp.get("data")
     if isinstance(data, dict):
-        text = data.get("high_quality_text") or data.get("text")
+        inner = data.get("data") if isinstance(data.get("data"), dict) else data
+        text = inner.get("high_quality_text") or inner.get("text") or data.get("high_quality_text") or data.get("text")
         if isinstance(text, str) and text.strip():
-            return text.strip(), False, None
+            return text.strip(), False, False, None
     if not resp.get("ok"):
         err = resp.get("error")
         msg = err.get("message") if isinstance(err, dict) else str(err or "CLI video text failed")
-        return None, False, msg
-    return None, True, "官方 CLI 返回空文稿"
+        return None, False, False, msg
+    return None, True, False, "官方 CLI 返回空文稿"
 
 
-def _extract_cli_video(resp: dict[str, Any]) -> dict[str, Any]:
+def _extract_comment_words(resp: dict[str, Any], limit: int = 20) -> list[dict[str, Any]]:
     data = resp.get("data")
-    if not isinstance(data, dict):
-        return {}
-    infos = data.get("VideoInfo") or data.get("video_info") or data.get("aweme_detail")
-    if isinstance(infos, list) and infos and isinstance(infos[0], dict):
-        return infos[0]
-    if isinstance(infos, dict):
-        return infos
-    return data if "aweme_id" in data or "desc" in data else {}
+    rows: list[Any] = []
+    if isinstance(data, dict):
+        inner = data.get("data") if isinstance(data.get("data"), dict) else data
+        for key in ("word_list", "comment_words", "list", "objs", "items"):
+            cand = inner.get(key)
+            if isinstance(cand, list) and cand:
+                rows = cand
+                break
+    out: list[dict[str, Any]] = []
+    for raw in rows[:limit]:
+        if isinstance(raw, dict):
+            word = str(raw.get("word") or raw.get("keyword") or raw.get("text") or raw.get("name") or "").strip()
+            if not word:
+                continue
+            out.append(
+                {
+                    "word": word,
+                    "weight": raw.get("weight") or raw.get("score") or raw.get("count") or raw.get("hot_value"),
+                }
+            )
+    return out
 
 
 def run_breakdown(
@@ -53,6 +75,8 @@ def run_breakdown(
     auto_fallback_download: bool = False,
     do_transcribe: bool = False,
     with_comments: bool = False,
+    reply_comment_id: str | None = None,
+    with_comment_words: bool = False,
     output_dir: str | None = None,
     max_usd: float | None = None,
     disable_beatapi: bool = False,
@@ -91,45 +115,32 @@ def run_breakdown(
         "source": None,
         "text": None,
         "missing_from_cli": False,
+        "cli_own_video_only": False,
         "txt_path": None,
         "srt_path": None,
     }
     xingtu_stats: dict[str, Any] = {}
     comments: list[dict[str, Any]] = []
+    comment_replies: list[dict[str, Any]] = []
+    comment_words: list[dict[str, Any]] = []
     media_download: dict[str, Any] = {"downloaded": False, "path": None, "probe": None, "play_url_found": False}
 
-    # 1. Free CLI first when logged in and we have numeric item_id
+    # 1. Free CLI `video text` first when logged in (v1.0.12 only allows own videos;
+    #    `video get` and `comment list` were removed in official v1.0.12)
     if cli_ready and resolved_id:
         engines_used.append("douyin-open-cli")
-        get_resp = cli.run_readonly(["video", "get", "--video-id", resolved_id])
-        cli_vid = _extract_cli_video(get_resp)
-        if cli_vid:
-            video_info = engine.normalize_aweme(cli_vid)
         text_resp = cli.run_readonly(["video", "text", "--video-id", resolved_id])
-        cli_text, is_missing, text_reason = _extract_cli_text(text_resp)
+        cli_text, is_missing, own_only, text_reason = _extract_cli_text(text_resp)
         if cli_text:
             transcript["source"] = "douyin-open-cli (high_quality_text)"
             transcript["text"] = cli_text
         else:
             transcript["missing_from_cli"] = is_missing
+            transcript["cli_own_video_only"] = own_only
             if text_reason:
                 notes.append(text_reason)
-        if with_comments:
-            cmt_resp = cli.run_readonly(["comment", "list", "--video-id", resolved_id, "--page-size", "20"])
-            raw_cmts = (cmt_resp.get("data") or {}).get("Comments") or (cmt_resp.get("data") or {}).get("comments") or []
-            if isinstance(raw_cmts, list):
-                comments = [
-                    {
-                        "cid": str(c.get("cid") or c.get("CommentId") or ""),
-                        "text": str(c.get("text") or c.get("Text") or "").strip(),
-                        "digg_count": int(c.get("digg_count") or c.get("DiggCount") or 0),
-                        "user": (c.get("user") or {}).get("nickname") if isinstance(c.get("user"), dict) else c.get("UserName"),
-                    }
-                    for c in raw_cmts[:15]
-                    if isinstance(c, dict)
-                ]
     elif not cli_ready:
-        notes.append("官方 douyin-open-cli 当前未登录，跳过免费 CLI 文稿拉取，自动走可用通道。")
+        notes.append("官方 douyin-open-cli 当前未登录，跳过免费自有视频文稿查询，直接走 BeatAPI 通道。")
 
     # 2. If share_url already fetched detail during resolve, reuse it without extra cost
     if target.get("share_detail_response"):
@@ -177,6 +188,7 @@ def run_breakdown(
                             "cid": str(c.get("cid") or ""),
                             "text": str(c.get("text") or "").strip(),
                             "digg_count": int(c.get("digg_count") or 0),
+                            "reply_comment_total": int(c.get("reply_comment_total") or 0),
                             "user": (c.get("user") or {}).get("nickname") if isinstance(c.get("user"), dict) else None,
                         }
                         for c in raw_cmts[:15]
@@ -187,6 +199,40 @@ def run_breakdown(
                 notes.append(str(exc))
             except engine.EngineError as exc:
                 notes.append(f"评论拉取失败：{exc}")
+
+        if reply_comment_id and not budget_tripped:
+            try:
+                rep_resp = api.call(
+                    "douyin.app.v3.fetch_video_comment_replies",
+                    {"item_id": resolved_id, "comment_id": str(reply_comment_id), "cursor": 0, "count": 20},
+                )
+                raw_reps = (rep_resp.get("data") or {}).get("comments") or []
+                if isinstance(raw_reps, list):
+                    comment_replies = [
+                        {
+                            "cid": str(c.get("cid") or ""),
+                            "text": str(c.get("text") or "").strip(),
+                            "digg_count": int(c.get("digg_count") or 0),
+                            "user": (c.get("user") or {}).get("nickname") if isinstance(c.get("user"), dict) else None,
+                        }
+                        for c in raw_reps[:15]
+                        if isinstance(c, dict)
+                    ]
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
+            except engine.EngineError as exc:
+                notes.append(f"楼中楼回复拉取失败：{exc}")
+
+        if with_comment_words and not budget_tripped:
+            try:
+                cw_resp = api.call("douyin.billboard.fetch_hot_comment_word_list", {"aweme_id": resolved_id})
+                comment_words = _extract_comment_words(cw_resp)
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
+            except engine.EngineError as exc:
+                notes.append(f"评论热词词云拉取失败：{exc}")
 
         need_fallback_download = (not no_download) and (
             force_download
@@ -225,7 +271,7 @@ def run_breakdown(
             notes.append("当前未下载原片（省去 $0.015）；如需下载无水印原片并本地转写文案，请加 `--download --transcribe`。")
     elif not api.configured:
         notes.append(
-            f"未配置 BeatAPI Key（免费降级模式）：已跳过真实播放量、真实互动率及无水印原片兜底；{engine.BEATAPI_BIND_HINT}"
+            f"未配置 BeatAPI Key（免费降级模式）：官方 CLI v1.0.12 已移除公开作品详情/评论读取并限制文稿仅可查自己视频；如需拆解他人爆款、查真实播放量、读评论与楼中楼或无水印原片转写，请{engine.BEATAPI_BIND_HINT}"
         )
         if not resolved_id and share_url:
             notes.append("本地 302 跳转未能解析出数字 aweme_id；请传入包含 `/video/<数字ID>` 的完整链接、直接传 `--item-id`，或配置 BeatAPI Key（https://beatapi.io）。")
@@ -288,6 +334,8 @@ def run_breakdown(
         "transcript": transcript,
         "media_download": media_download,
         "top_comments": comments,
+        "comment_replies": comment_replies,
+        "comment_words": comment_words,
         "notes": notes,
         "cost": tracker.summary_dict(),
         "cost_summary": tracker.human_summary(),
@@ -334,7 +382,19 @@ def render_human(res: dict[str, Any]) -> str:
         lines.append("")
         lines.append(f"## 高赞评论节选（{len(res['top_comments'])} 条）")
         for idx, c in enumerate(res["top_comments"][:8], start=1):
+            cid_str = f" | cid=`{c['cid']}`" if c.get("cid") else ""
+            lines.append(f"{idx}. [{engine.format_count(c['digg_count'])}赞{cid_str}] {c['text']}")
+
+    if res.get("comment_replies"):
+        lines.append("")
+        lines.append(f"## 楼中楼回复节选（{len(res['comment_replies'])} 条）")
+        for idx, c in enumerate(res["comment_replies"][:8], start=1):
             lines.append(f"{idx}. [{engine.format_count(c['digg_count'])}赞] {c['text']}")
+
+    if res.get("comment_words"):
+        lines.append("")
+        words_str = " / ".join(w["word"] for w in res["comment_words"][:12])
+        lines.append(f"## 评论区高频热词\n- {words_str}")
 
     if res["notes"]:
         lines.append("")
@@ -359,7 +419,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="仅在官方 CLI 返回 28001007 缺文稿时自动下载无水印原片兜底（约 $0.015）",
     )
     parser.add_argument("--transcribe", action="store_true", help="下载无水印原片后调用本地 ffmpeg + whisper-cli 自动转写")
-    parser.add_argument("--comments", action="store_true", help="同步拉取高赞评论用于受众痛点分析")
+    parser.add_argument("--comments", action="store_true", help="同步拉取高赞一级评论用于受众痛点分析（BeatAPI）")
+    parser.add_argument("--reply-comment-id", help="可选：拉取指定一级评论 ID 下的楼中楼回复（BeatAPI）")
+    parser.add_argument("--comment-words", action="store_true", help="可选：拉取作品评论区热词词云权重（BeatAPI）")
     parser.add_argument("--output-dir", help="视频与转写文稿保存目录")
     parser.add_argument("--max-usd", type=float, default=None, help="单次运行 BeatAPI 预算上限（美元，默认 0.20，0=不限）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -380,6 +442,8 @@ def main() -> int:
         auto_fallback_download=args.auto_fallback_download,
         do_transcribe=args.transcribe,
         with_comments=args.comments,
+        reply_comment_id=args.reply_comment_id,
+        with_comment_words=args.comment_words,
         output_dir=args.output_dir,
         max_usd=args.max_usd,
         disable_beatapi=args.no_beatapi,

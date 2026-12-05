@@ -13,7 +13,6 @@ from unittest.mock import patch
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-import avatar_guide  # noqa: E402
 import breakdown  # noqa: E402
 import competitor  # noqa: E402
 import creator_ops  # noqa: E402
@@ -32,7 +31,7 @@ class FakeCLI(engine.DouyinCLIClient):
         self.calls: list[list[str]] = []
 
     def version(self) -> str | None:
-        return "1.0.6" if self._installed else None
+        return "1.0.12" if self._installed else None
 
     def auth_status(self) -> dict:
         return {
@@ -122,67 +121,69 @@ class TestEngineCore(unittest.TestCase):
             "MS4wLjABAAAA_testSecUid1234567890",
         )
 
-    def test_write_guard_blocks_all_mutations(self) -> None:
+    def test_write_guard_blocks_all_mutations_and_removed_v1012_commands(self) -> None:
         cli = FakeCLI()
         blocked_commands = [
             ["video", "upload", "--file", "/tmp/a.mp4", "--yes"],
             ["video", "publish", "--video-id", "abc", "--title", "hi", "--yes"],
+            ["video", "get", "--video-id", "123"],
+            ["search", "video", "--keyword", "AI"],
+            ["comment", "list", "--video-id", "123"],
             ["comment", "create", "--video-id", "123", "--text", "hi", "--yes"],
-            ["comment", "reply", "--video-id", "123", "--comment-id", "456", "--text", "hi", "--yes"],
-            ["avatar", "create", "--yes"],
-            ["avatar", "agreement", "confirm", "--agreed", "--yes"],
-            ["avatar", "biz", "activate", "--biz-id", "format", "--yes"],
-            ["high-code-avatar", "publish", "start", "--yes"],
-            ["video", "get", "--video-id", "123", "--yes"],
+            ["avatar", "biz", "list"],
+            ["high-code-avatar", "get"],
+            ["video", "text", "--video-id", "123", "--yes"],
         ]
         for cmd in blocked_commands:
             self.assertFalse(engine.DouyinCLIClient.is_read_only_command(cmd), f"Should block {cmd}")
             with self.assertRaises(engine.WriteGuardError):
                 cli.run_readonly(cmd)
 
-        self.assertTrue(engine.DouyinCLIClient.is_read_only_command(["video", "text", "--video-id", "123"]))
-        self.assertTrue(engine.DouyinCLIClient.is_read_only_command(["avatar", "biz", "list"]))
+        for allowed in (
+            ["auth", "status"],
+            ["user", "favorites", "--count", "10"],
+            ["video", "list", "--count", "10"],
+            ["video", "text", "--video-id", "123"],
+            ["video", "parse", "--video-id", "123"],
+        ):
+            self.assertTrue(engine.DouyinCLIClient.is_read_only_command(allowed), f"Should allow {allowed}")
 
 
 class TestDualEngineWorkflows(unittest.TestCase):
-    def test_breakdown_graceful_degradation_without_key(self) -> None:
+    def test_breakdown_graceful_degradation_without_key_own_video_text(self) -> None:
         cli = FakeCLI(
             logged_in=True,
             responses={
-                ("video", "get"): {
-                    "ok": True,
-                    "data": {
-                        "VideoInfo": [
-                            {
-                                "aweme_id": "7481234567890123456",
-                                "desc": "免费 CLI 测试视频",
-                                "statistics": {"digg_count": 1200, "comment_count": 80, "collect_count": 300, "share_count": 100},
-                            }
-                        ]
-                    },
-                },
-                ("video", "text"): {"ok": True, "data": {"high_quality_text": "这是免费拉取的完整口播文稿。"}},
+                ("video", "text"): {"ok": True, "data": {"high_quality_text": "这是免费拉取的自有视频口播文稿。"}},
             },
         )
         api = FakeBeatAPI(configured=False)
         res = breakdown.run_breakdown(item_id="7481234567890123456", cli=cli, api=api)
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["engines_used"], ["douyin-open-cli"])
-        self.assertEqual(res["transcript"]["text"], "这是免费拉取的完整口播文稿。")
+        self.assertEqual(res["transcript"]["text"], "这是免费拉取的自有视频口播文稿。")
         self.assertEqual(res["cost"]["total_price_usd"], "0.000")
         self.assertTrue(any("https://beatapi.io" in n for n in res["notes"]))
 
-    def test_breakdown_28001007_triggers_fallback_and_play_count(self) -> None:
+    def test_breakdown_v1012_own_video_only_and_beatapi_comments_replies_words(self) -> None:
         cli = FakeCLI(
             logged_in=True,
             responses={
-                ("video", "get"): {"ok": True, "data": {"VideoInfo": [{"aweme_id": "7481234567890123456", "desc": "无文稿爆款"}]}},
-                ("video", "text"): {"ok": False, "error": {"code": "28001007", "message": "item_id not available"}},
+                ("video", "text"): {
+                    "ok": False,
+                    "data": {"err_no": 28001007, "err_msg": "只能查自己的视频"},
+                    "error": {"code": "API_ERROR", "message": "err_no=28001007 message=只能查自己的视频"},
+                },
             },
         )
         api = FakeBeatAPI(
             configured=True,
             responses={
+                "douyin.app.v3.fetch_one_video": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"aweme_detail": {"aweme_id": "7481234567890123456", "desc": "他人公开爆款"}},
+                },
                 "douyin.xingtu_v2.get_item_play_count": {
                     "status": "succeeded",
                     "usage": {"price_usd": "0.006"},
@@ -198,6 +199,21 @@ class TestDualEngineWorkflows(unittest.TestCase):
                             }
                         }
                     },
+                },
+                "douyin.app.v3.fetch_video_comments": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"comments": [{"cid": "c100", "text": "求教程！", "digg_count": 320, "reply_comment_total": 12}]},
+                },
+                "douyin.app.v3.fetch_video_comment_replies": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"comments": [{"cid": "r200", "text": "已整理在主页", "digg_count": 45}]},
+                },
+                "douyin.billboard.fetch_hot_comment_word_list": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"data": {"word_list": [{"word": "怎么买", "weight": 98}, {"word": "链接", "weight": 85}]}},
                 },
                 "douyin.app.v3.fetch_video_high_quality_play_url": {
                     "status": "succeeded",
@@ -216,14 +232,21 @@ class TestDualEngineWorkflows(unittest.TestCase):
                     item_id="7481234567890123456",
                     output_dir=tmp,
                     auto_fallback_download=True,
+                    with_comments=True,
+                    reply_comment_id="c100",
+                    with_comment_words=True,
                     cli=cli,
                     api=api,
                 )
 
         self.assertTrue(res["transcript"]["missing_from_cli"])
+        self.assertTrue(res["transcript"]["cli_own_video_only"])
         self.assertEqual(res["metrics"]["watch_cnt"], 500000)
+        self.assertEqual(len(res["top_comments"]), 1)
+        self.assertEqual(len(res["comment_replies"]), 1)
+        self.assertEqual([w["word"] for w in res["comment_words"]], ["怎么买", "链接"])
         self.assertTrue(res["media_download"]["downloaded"])
-        self.assertEqual(res["cost"]["total_price_usd"], "0.021")
+        self.assertEqual(res["cost"]["total_price_usd"], "0.033")
 
     def test_breakdown_no_cli_default_skips_download_and_explicit_flag_triggers(self) -> None:
         cli = FakeCLI(installed=True, logged_in=False)
@@ -284,14 +307,14 @@ class TestDualEngineWorkflows(unittest.TestCase):
         self.assertIn("douyin.app.v3.fetch_video_high_quality_play_url", [a for a, _ in api_tr.called_actions])
         self.assertEqual(res_tr["transcript"]["text"], "本地转写成功")
 
-    def test_radar_keyword_fallback_uses_video_search_v1(self) -> None:
-        cli = FakeCLI(installed=True, logged_in=False)
+    def test_radar_search_modes_use_beatapi_even_when_cli_logged_in(self) -> None:
+        cli = FakeCLI(installed=True, logged_in=True)
         api = FakeBeatAPI(
             configured=True,
             responses={
                 "douyin.search.fetch_video_search_v1": {
                     "status": "succeeded",
-                    "usage": {"price_usd": "0.003"},
+                    "usage": {"price_usd": "0.030"},
                     "data": {
                         "business_data": [
                             {
@@ -306,16 +329,42 @@ class TestDualEngineWorkflows(unittest.TestCase):
                             }
                         ]
                     },
-                }
+                },
+                "douyin.search.fetch_image_search_v3": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.030"},
+                    "data": {
+                        "data": [
+                            {
+                                "aweme_info": {
+                                    "aweme_id": "7700000000000000002",
+                                    "desc": "副业实操图文笔记",
+                                    "author": {"nickname": "增长笔记"},
+                                    "statistics": {"digg_count": 1800, "comment_count": 60, "collect_count": 900, "share_count": 80},
+                                }
+                            }
+                        ]
+                    },
+                },
+                "douyin.search.fetch_search_suggest": {
+                    "status": "succeeded",
+                    "usage": {"price_usd": "0.003"},
+                    "data": {"sug_list": [{"content": "出海增长怎么获客"}, {"content": "出海增长案例"}]},
+                },
             },
         )
-        res = radar.run_radar(mode="keyword", keyword="AI编程", limit=5, cli=cli, api=api)
-        self.assertEqual(res["status"], "ok")
-        self.assertEqual([a for a, _ in api.called_actions], ["douyin.search.fetch_video_search_v1"])
-        items = res["sections"]["keyword"]["items"]
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["aweme_id"], "7700000000000000001")
-        self.assertEqual(items[0]["author_nickname"], "程序员老王")
+        res_kw = radar.run_radar(mode="keyword", keyword="AI编程", limit=5, cli=cli, api=api)
+        self.assertEqual(res_kw["status"], "ok")
+        self.assertEqual(cli.calls, [])  # Never calls removed CLI `search video`
+        self.assertEqual(res_kw["sections"]["keyword"]["items"][0]["aweme_id"], "7700000000000000001")
+
+        res_img = radar.run_radar(mode="image-text", keyword="副业", limit=5, cli=cli, api=api)
+        self.assertEqual(res_img["status"], "ok")
+        self.assertEqual(res_img["sections"]["image-text"]["items"][0]["aweme_id"], "7700000000000000002")
+
+        res_sug = radar.run_radar(mode="suggest", keyword="出海增长", limit=5, cli=cli, api=api)
+        self.assertEqual(res_sug["status"], "ok")
+        self.assertEqual([x["keyword"] for x in res_sug["sections"]["suggest"]["items"]], ["出海增长怎么获客", "出海增长案例"])
 
     def test_competitor_falls_back_to_user_search_when_hot_list_empty(self) -> None:
         cli = FakeCLI(installed=True, logged_in=False)
@@ -391,82 +440,93 @@ class TestDualEngineWorkflows(unittest.TestCase):
         dl = download.run_download(raw_input="7481234567890123456", api=api)
         self.assertEqual(dl["status"], "degraded")
 
-    def test_creator_ops_publish_preflight_and_comment_guard(self) -> None:
+    def test_creator_ops_v1012_review_favorites_and_local_qa(self) -> None:
+        cli = FakeCLI(
+            installed=True,
+            logged_in=True,
+            responses={
+                ("video", "list"): {
+                    "ok": True,
+                    "data": {
+                        "err_no": 0,
+                        "data": {
+                            "ItemIds": [7711959554170408226, 7711959558176001307],
+                            "AwemeList": [
+                                {
+                                    "ItemInfo": {
+                                        "BaseInfo": {
+                                            "Id": 7711959558176001307,
+                                            "CreateTime": 1795580523,
+                                            "Desc": "拆解谷歌和AI搜索 #出海 #人工智能",
+                                        },
+                                        "ShareInfo": {"Url": "https://www.iesdouyin.com/share/video/7711959558176001307/"},
+                                    }
+                                }
+                            ],
+                        },
+                    },
+                },
+                ("user", "favorites"): {
+                    "ok": True,
+                    "data": {
+                        "err_no": 0,
+                        "data": {
+                            "ItemIds": [7714286302132752123],
+                            "Items": [
+                                {
+                                    "ItemInfo": {
+                                        "BaseInfo": {
+                                            "Id": 7714286302132752123,
+                                            "CreateTime": 1796122245,
+                                            "Desc": "《脱稿思维》第四讲 #表达力提升",
+                                        }
+                                    }
+                                }
+                            ],
+                        },
+                    },
+                },
+            },
+        )
+        api_off = FakeBeatAPI(configured=False)
+        rev = creator_ops.run_review(count=10, cli=cli, api=api_off)
+        self.assertEqual(rev["status"], "ok")
+        self.assertEqual(rev["summary"]["sample_size"], 2)
+        self.assertEqual(rev["videos"][0]["aweme_id"], "7711959558176001307")
+        self.assertIn("出海", rev["videos"][0]["hashtags"])
+
+        fav = creator_ops.run_favorites(count=10, cli=cli, api=api_off)
+        self.assertEqual(fav["status"], "ok")
+        self.assertEqual(fav["count"], 1)
+        self.assertEqual(fav["videos"][0]["aweme_id"], "7714286302132752123")
+        self.assertIn("breakdown.py", fav["videos"][0]["breakdown_cmd"])
+
         with tempfile.TemporaryDirectory() as tmp:
             fake_video = Path(tmp) / "big_demo.mp4"
             fake_video.write_bytes(b"0" * 1024)
-            draft_out = Path(tmp) / "publish.json"
             with patch.object(
                 engine,
                 "probe_video",
                 return_value={
                     "exists": True,
-                    "size_bytes": 180 * 1024 * 1024,
-                    "size_mb": 180.0,
+                    "size_bytes": 620 * 1024 * 1024,
+                    "size_mb": 620.0,
                     "ffprobe_available": True,
                     "valid_video": True,
                     "duration_sec": 95.0,
                     "width": 1080,
                     "height": 1920,
+                    "video_codec": "h264",
                 },
             ):
                 pub = creator_ops.run_preflight_publish(
                     video_file=str(fake_video),
-                    title="测试安全投稿 #AI工具",
-                    upload_mbps=10.0,
-                    out_path=str(draft_out),
+                    title="测试本地成片质检 #AI工具",
                 )
             self.assertFalse(pub["executed_write"])
-            self.assertEqual(pub["safety_gate"], "STOPPED_BEFORE_WRITE")
-            self.assertEqual(pub["upload_estimate"]["risk"], "high_timeout_risk")
-            self.assertIsNotNone(pub["upload_estimate"]["suggested_compress_cmd"])
-            self.assertTrue(draft_out.is_file())
-            saved = json.loads(draft_out.read_text(encoding="utf-8"))
-            self.assertEqual(saved["private_status"], 1)
-
-            state_file = Path(tmp) / "state.json"
-            state_file.write_text(
-                json.dumps({"replied_targets": {"7481234567890123456:999": {"at": "2026-12-04T10:00:00"}}}),
-                encoding="utf-8",
-            )
-            cli = FakeCLI(installed=True, logged_in=False)
-            guard = creator_ops.run_comment_guard(
-                video_id="7481234567890123456",
-                comment_id="999",
-                draft_text="谢谢关注！",
-                state_file=str(state_file),
-                cli=cli,
-            )
-            self.assertFalse(guard["executed_write"])
-            self.assertTrue(guard["duplicate_detected"])
-            self.assertEqual(guard["status"], "blocked_duplicate_or_invalid")
-            self.assertIsNone(guard["manual_command_after_confirmation"])
-
-    def test_avatar_guide_maps_user_friendly_labels_and_hides_voice_id(self) -> None:
-        cli = FakeCLI(
-            installed=True,
-            logged_in=True,
-            responses={
-                ("avatar", "biz", "list"): {
-                    "ok": True,
-                    "data": {"BizIdList": ["comment", "format"], "ExternalBizIdList": ["format"]},
-                },
-                ("avatar", "profile", "get"): {"ok": True, "data": {"OnlineProfile": "科技博主分身"}},
-                ("avatar", "voice", "query"): {
-                    "ok": True,
-                    "data": {"has_avatar_voice": True, "generate_status": 2, "voice_id": "secret_internal_voice_999"},
-                },
-                ("high-code-avatar", "get"): {"ok": True, "data": {"Exists": True, "TemplateCodeURL": "https://example.com/tpl.zip"}},
-                ("high-code-avatar", "publish", "status"): {"ok": True, "data": {"Publish": {"Status": "DEPLOYED"}}},
-            },
-        )
-        res = avatar_guide.run_status(cli=cli)
-        self.assertEqual(res["status"], "ok")
-        self.assertTrue(res["has_basic_avatar"])
-        scenes = {s["scene"]: s["runtime"] for s in res["activated_scenes"]}
-        self.assertEqual(scenes["评论"], "官方托管")
-        self.assertEqual(scenes["AI 聊天"], "自己写代码定制")
-        self.assertNotIn("secret_internal_voice_999", json.dumps(res, ensure_ascii=False))
+            self.assertEqual(pub["status"], "qa_passed_for_manual_upload")
+            self.assertEqual(pub["publish_portal"], "https://creator.douyin.com/")
+            self.assertIsNotNone(pub["suggested_compress_cmd"])
 
     def test_doctor_no_beatapi_mode(self) -> None:
         rep = doctor.run_doctor(disable_beatapi=True)
@@ -731,8 +791,8 @@ class TestDualEngineWorkflows(unittest.TestCase):
             installed=True,
             logged_in=True,
             responses={
-                ("video", "list"): {"ok": True, "data": {"List": [{"aweme_id": "7700000000000000111", "desc": "自己视频"}]}},
-                ("video", "get"): {"ok": True, "data": {"VideoInfo": [{"aweme_id": "7700000000000000111", "desc": "视频"}]}},
+                ("video", "list"): {"ok": True, "data": {"data": {"ItemIds": [7700000000000000111], "AwemeList": []}}},
+                ("user", "favorites"): {"ok": True, "data": {"data": {"ItemIds": [7700000000000000222], "Items": []}}},
                 ("video", "text"): {"ok": True, "data": {"high_quality_text": "文稿"}},
             },
         )
@@ -741,9 +801,10 @@ class TestDualEngineWorkflows(unittest.TestCase):
         doc_res = doctor.run_doctor(disable_beatapi=True, cli=cli_on)
         bd_res = breakdown.run_breakdown(item_id="7700000000000000111", cli=cli_on, api=api_off)
         comp_res = competitor.run_competitor(query="测试", cli=cli_off, api=api_off)
-        rad_res = radar.run_radar(mode="low-fan", limit=3, cli=cli_off, api=api_off)
+        rad_res = radar.run_radar(mode="keyword", keyword="AI", limit=3, cli=cli_on, api=api_off)
         dl_res = download.run_download(raw_input="7700000000000000111", api=api_off)
         rev_res = creator_ops.run_review(count=5, with_play_stats=True, cli=cli_on, api=api_off)
+        fav_res = creator_ops.run_favorites(count=5, with_play_stats=True, cli=cli_on, api=api_off)
 
         for name, payload in (
             ("doctor", doc_res),
@@ -751,7 +812,8 @@ class TestDualEngineWorkflows(unittest.TestCase):
             ("competitor", comp_res),
             ("radar", rad_res),
             ("download", dl_res),
-            ("creator_ops", rev_res),
+            ("creator_ops_review", rev_res),
+            ("creator_ops_favorites", fav_res),
         ):
             blob = json.dumps(payload, ensure_ascii=False)
             self.assertIn("https://beatapi.io", blob, f"{name} degradation output missing https://beatapi.io")

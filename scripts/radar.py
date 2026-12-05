@@ -89,6 +89,47 @@ def _extract_search_videos(resp: dict[str, Any], limit: int) -> list[dict[str, A
     return [engine.normalize_aweme(item) for item in raw_candidates[:limit]]
 
 
+def _extract_suggest_words(resp: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+    """Extract normalized search suggest keywords from BeatAPI search suggest response."""
+    data = resp.get("data")
+    rows: list[Any] = []
+    if isinstance(data, dict):
+        for key in ("sug_list", "data", "words", "list", "items"):
+            cand = data.get(key)
+            if isinstance(cand, list) and cand:
+                rows = cand
+                break
+        if not rows and isinstance(data.get("data"), dict):
+            inner = data["data"]
+            for key in ("sug_list", "words", "list", "items"):
+                cand = inner.get(key)
+                if isinstance(cand, list) and cand:
+                    rows = cand
+                    break
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in rows:
+        if len(out) >= limit:
+            break
+        if isinstance(raw, str):
+            word = raw.strip()
+        elif isinstance(raw, dict):
+            word = str(
+                raw.get("content")
+                or raw.get("word")
+                or raw.get("keyword")
+                or raw.get("text")
+                or raw.get("query")
+                or ""
+            ).strip()
+        else:
+            continue
+        if word and word not in seen:
+            seen.add(word)
+            out.append({"keyword": word})
+    return out
+
+
 def _normalize_hot_topics(resp: dict[str, Any], limit: int) -> list[dict[str, Any]]:
     data = resp.get("data")
     rows = data.get("current") if isinstance(data, dict) else []
@@ -142,7 +183,7 @@ def run_radar(
             action, title = BILLBOARD_ACTIONS[m]
             if not api.configured:
                 notes.append(
-                    f"「{title}」需要 BeatAPI 商业接口（约 $0.003/次）；未配置 Key 时可先改用 `--mode keyword --keyword <行业词>` 跑免费 CLI V3 搜索，或{engine.BEATAPI_BIND_HINT}"
+                    f"「{title}」需要 BeatAPI 商业接口（约 $0.003/次）；请{engine.BEATAPI_BIND_HINT}"
                 )
                 continue
             if "beatapi" not in engines_used:
@@ -185,38 +226,7 @@ def run_radar(
             if not keyword:
                 notes.append("`--mode keyword` 需要传入 `--keyword <搜索词>`。")
                 continue
-            cli_auth = cli.auth_status()
-            if cli_auth["installed"] and cli_auth["logged_in"]:
-                if "douyin-open-cli" not in engines_used:
-                    engines_used.append("douyin-open-cli")
-                resp = cli.run_readonly(
-                    [
-                        "search",
-                        "video",
-                        "--keyword",
-                        keyword,
-                        "--count",
-                        str(max(1, min(limit, 20))),
-                        "--publish-time",
-                        "7",
-                        "--sort-type",
-                        "1",
-                    ]
-                )
-                raw_vids = (resp.get("data") or {}).get("video_list") or []
-                items = []
-                for raw in raw_vids[:limit]:
-                    if not isinstance(raw, dict):
-                        continue
-                    norm = engine.normalize_aweme(raw)
-                    norm["has_high_quality_text"] = bool(raw.get("high_quality_text"))
-                    norm["text_preview"] = str(raw.get("high_quality_text") or "")[:160]
-                    items.append(norm)
-                sections["keyword"] = {
-                    "title": f"免费 V3 关键词热帖聚类 · {keyword}",
-                    "items": items,
-                }
-            elif api.configured:
+            if api.configured:
                 if "beatapi" not in engines_used:
                     engines_used.append("beatapi")
                 search_params = {
@@ -250,7 +260,7 @@ def run_radar(
                         notes.append(f"{label} 调用失败，尝试备用接口：{exc}")
 
                 if search_items:
-                    notes.append(f"官方 CLI 未登录，已自动通过 {search_source} 拉取全站视频结果。")
+                    notes.append(f"官方 CLI v1.0.12 已下线 V3 搜索，已通过 {search_source} 完整接管全站视频搜索。")
                     sections["keyword"] = {
                         "title": f"全站视频关键词搜索 · {keyword}",
                         "items": search_items,
@@ -272,7 +282,58 @@ def run_radar(
                     except engine.EngineError as exc:
                         notes.append(f"低粉爆款榜关键词筛选失败：{exc}")
             else:
-                notes.append(f"免费关键词搜索需先登录 `douyin-open-cli auth login`，或{engine.BEATAPI_BIND_HINT}")
+                notes.append(
+                    f"抖音官方 CLI 已全面下线站内 V3 搜索（服务端返回 28001056），全站关键词搜视频由 BeatAPI 接管；请{engine.BEATAPI_BIND_HINT}"
+                )
+
+        elif m == "image-text":
+            if not keyword:
+                notes.append("`--mode image-text` 需要传入 `--keyword <搜索词>`。")
+                continue
+            if not api.configured:
+                notes.append(
+                    f"抖音官方 CLI 已下线站内图文搜索，全站图文搜索由 BeatAPI (`douyin.search.fetch_image_search_v3`) 接管；请{engine.BEATAPI_BIND_HINT}"
+                )
+                continue
+            if "beatapi" not in engines_used:
+                engines_used.append("beatapi")
+            try:
+                img_resp = api.call(
+                    "douyin.search.fetch_image_search_v3",
+                    {"keyword": keyword, "cursor": 0, "search_id": ""},
+                )
+                sections["image-text"] = {
+                    "title": f"全站图文关键词搜索 · {keyword}",
+                    "items": _extract_search_videos(img_resp, limit),
+                }
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
+            except engine.EngineError as exc:
+                notes.append(f"全站图文搜索失败：{exc}")
+
+        elif m == "suggest":
+            if not keyword:
+                notes.append("`--mode suggest` 需要传入 `--keyword <搜索词>`。")
+                continue
+            if not api.configured:
+                notes.append(
+                    f"抖音搜索下拉推荐词需要 BeatAPI (`douyin.search.fetch_search_suggest`)；请{engine.BEATAPI_BIND_HINT}"
+                )
+                continue
+            if "beatapi" not in engines_used:
+                engines_used.append("beatapi")
+            try:
+                sug_resp = api.call("douyin.search.fetch_search_suggest", {"keyword": keyword})
+                sections["suggest"] = {
+                    "title": f"抖音搜索下拉推荐长尾词 · {keyword}",
+                    "items": _extract_suggest_words(sug_resp, limit),
+                }
+            except engine.BudgetLimitError as exc:
+                budget_tripped = True
+                notes.append(str(exc))
+            except engine.EngineError as exc:
+                notes.append(f"抖音搜索下拉推荐词拉取失败：{exc}")
 
     status = "ok" if sections else "degraded"
     return {
@@ -305,15 +366,13 @@ def render_human(res: dict[str, Any]) -> str:
                 lines.append(
                     f"- #{item.get('rank')} **[{item.get('category') or '综合'}] {item.get('topic_name')}** — 指数 {engine.format_count(item.get('topic_index'))} | 播放 {engine.format_count(item.get('vv'))} | 内容数 {engine.format_count(item.get('content_cnt'))}"
                 )
-        elif key == "keyword" and sec["items"] and "desc" in sec["items"][0]:
+        elif key == "suggest":
             for idx, item in enumerate(sec["items"], start=1):
-                text_flag = (
-                    f" | 文稿={'有' if item.get('has_high_quality_text') else '无'}"
-                    if "has_high_quality_text" in item
-                    else f" | 评论 {engine.format_count(item.get('comment_count'))} | 收藏 {engine.format_count(item.get('collect_count'))}"
-                )
+                lines.append(f"{idx}. {item.get('keyword')}")
+        elif key in {"keyword", "image-text"} and sec["items"] and "desc" in sec["items"][0]:
+            for idx, item in enumerate(sec["items"], start=1):
                 lines.append(
-                    f"{idx}. **{item['desc'][:70] or '（无标题）'}** — @{item['author_nickname'] or '-'} | 点赞 {engine.format_count(item['digg_count'])}{text_flag} (`{item['aweme_id']}`)"
+                    f"{idx}. **{item['desc'][:70] or '（无标题）'}** — @{item['author_nickname'] or '-'} | 点赞 {engine.format_count(item['digg_count'])} | 评论 {engine.format_count(item.get('comment_count'))} | 收藏 {engine.format_count(item.get('collect_count'))} (`{item['aweme_id']}`)"
                 )
         else:
             for idx, item in enumerate(sec["items"], start=1):
@@ -334,12 +393,12 @@ def render_human(res: dict[str, Any]) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="抖音低粉爆款榜 / 高完播率榜 / 高涨粉率榜 / 实时指数与关键词雷达")
+    parser = argparse.ArgumentParser(description="抖音低粉爆款榜 / 高完播率榜 / 高涨粉率榜 / 实时指数 / 全站视频与图文搜索雷达")
     parser.add_argument(
         "--mode",
-        choices=["low-fan", "high-play", "high-fan", "hot-topic", "keyword", "all"],
+        choices=["low-fan", "high-play", "high-fan", "hot-topic", "keyword", "image-text", "suggest", "all"],
         default="low-fan",
-        help="雷达模式（默认 low-fan 低粉爆款榜）",
+        help="雷达模式（默认 low-fan；keyword=全站搜视频，image-text=全站搜图文，suggest=下拉推荐长尾词）",
     )
     parser.add_argument("--limit", type=int, default=10, help="每类返回条数（默认 10）")
     parser.add_argument("--date-window", type=int, choices=[1, 24, 72, 168], default=24, help="榜单时间窗口小时数（1/24/72/168）")
